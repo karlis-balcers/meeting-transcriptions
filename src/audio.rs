@@ -1,0 +1,347 @@
+use crate::{settings::Settings, speech::RATE};
+use anyhow::{Context, Result, bail, ensure};
+use cpal::{
+    Device, SampleFormat, Stream,
+    traits::{DeviceTrait, HostTrait, StreamTrait},
+};
+use crossbeam_channel::Sender;
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+pub const MIC: usize = 0;
+pub const SYSTEM: usize = 1;
+
+pub enum Input {
+    Frame(usize, u32, Vec<f32>),
+    Fault(String),
+    #[cfg(windows)]
+    Speaker(String, String),
+    Mute(bool),
+    Rename(String, String),
+    Split,
+    Reset(u64),
+    Stop,
+}
+
+#[derive(Default)]
+pub struct Devices {
+    pub mic: Vec<String>,
+    pub system: Vec<String>,
+}
+
+fn label(d: &Device) -> Option<String> {
+    d.description().ok().map(|d| d.name().to_owned())
+}
+
+fn valid_output(d: &Device) -> bool {
+    // CoreAudio's input builder uses a physical mic on duplex devices. Never
+    // present that as system audio. WASAPI has separate render endpoints.
+    !cfg!(target_os = "macos") || !d.supports_input()
+}
+
+pub fn devices() -> Result<Devices> {
+    let host = cpal::default_host();
+    Ok(Devices {
+        mic: host.input_devices()?.filter_map(|d| label(&d)).collect(),
+        system: host
+            .output_devices()?
+            .filter(valid_output)
+            .filter_map(|d| label(&d))
+            .collect(),
+    })
+}
+
+pub fn open(s: &Settings, tx: &Sender<Input>) -> Result<Vec<Stream>> {
+    let host = cpal::default_host();
+    let mut streams = vec![];
+    if s.mic {
+        let d = if s.input_device_name.is_empty() {
+            host.default_input_device()
+        } else {
+            host.input_devices()?
+                .find(|d| label(d).as_ref() == Some(&s.input_device_name))
+        }
+        .context("Microphone unavailable. Choose another device or disable the mic.")?;
+        streams.push(
+            stream(d, MIC, tx).context(
+                "Cannot open microphone. Check microphone permission and input selection.",
+            )?,
+        );
+    }
+    if s.system {
+        let d = if s.output_device_name.is_empty() {
+            host.default_output_device()
+        } else {
+            host.output_devices()?
+                .find(|d| label(d).as_ref() == Some(&s.output_device_name))
+        }
+        .context("Playback device unavailable. Choose another output or disable system audio.")?;
+        ensure!(
+            valid_output(&d),
+            "This Mac device has a shared input and output. Choose a separate playback device or disable system audio."
+        );
+        streams.push(stream(d,SYSTEM,tx).context("Cannot capture system audio. Check system audio recording permission or choose mic only.")?);
+    }
+    for stream in &streams {
+        stream.play()?;
+    }
+    Ok(streams)
+}
+
+fn stream(device: Device, source: usize, tx: &Sender<Input>) -> Result<Stream> {
+    let config = if source == MIC {
+        device.default_input_config()?
+    } else {
+        device.default_output_config()?
+    };
+    let rate = config.sample_rate();
+    let channels = config.channels() as usize;
+    let data_tx = tx.clone();
+    let error_tx = tx.clone();
+    let failed = Arc::new(AtomicBool::new(false));
+    let err_flag = failed.clone();
+    let on_error = move |err: cpal::Error| {
+        if !matches!(
+            err.kind(),
+            cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied
+        ) && !err_flag.swap(true, Ordering::Relaxed)
+        {
+            let _ = error_tx.send(Input::Fault(format!("Audio device error: {err}")));
+        }
+    };
+    macro_rules! build {
+        ($sample:ty) => {{
+            device.build_input_stream(
+                config.into(),
+                move |data: &[$sample], _| {
+                    if failed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    // Leave room for control messages without ever waiting on the audio thread.
+                    if data_tx.len() >= 256 {
+                        failed.store(true, Ordering::Relaxed);
+                        let _ = data_tx.send(Input::Fault(
+                            "Capture fell behind. Recording stopped to prevent missing audio."
+                                .into(),
+                        ));
+                        return;
+                    }
+                    let mono = data
+                        .chunks_exact(channels)
+                        .map(|frame| {
+                            frame
+                                .iter()
+                                .map(|v| cpal::Sample::to_sample::<f32>(*v))
+                                .sum::<f32>()
+                                / channels as f32
+                        })
+                        .collect();
+                    let _ = data_tx.send(Input::Frame(source, rate, mono));
+                },
+                on_error,
+                None,
+            )?
+        }};
+    }
+    Ok(match config.sample_format() {
+        SampleFormat::F32 => build!(f32),
+        SampleFormat::F64 => build!(f64),
+        SampleFormat::I16 => build!(i16),
+        SampleFormat::I32 => build!(i32),
+        SampleFormat::U16 => build!(u16),
+        SampleFormat::U8 => build!(u8),
+        SampleFormat::I8 => build!(i8),
+        SampleFormat::I24 => build!(cpal::I24),
+        format => bail!("Unsupported audio format {format}"),
+    })
+}
+
+pub struct Clip {
+    pub source: usize,
+    pub speaker: String,
+    pub samples: Vec<f32>,
+    pub at: f64,
+    pub duration: f64,
+}
+
+pub const FRAME: usize = RATE / 50;
+
+// Integration over each 16 kHz sample interval. Carry fractional samples across
+// device callbacks so 44.1 kHz and 48 kHz sources keep their own clocks.
+#[derive(Default)]
+pub struct Gate {
+    phase: u32,
+    sum: f32,
+    frame: Vec<f32>,
+    lead: VecDeque<f32>,
+    speech: Vec<f32>,
+    start: f64,
+    voiced: usize,
+    quiet: usize,
+    pub peak: f32,
+    pub last: Option<Instant>,
+}
+
+impl Gate {
+    pub fn push(
+        &mut self,
+        data: &[f32],
+        rate: u32,
+        now: f64,
+        s: &Settings,
+        mut process: impl FnMut(&mut [f32; FRAME]),
+        mut emit: impl FnMut(&mut Self),
+    ) {
+        self.last = Some(Instant::now());
+        for (i, &sample) in data.iter().enumerate() {
+            let mut left = RATE as u32;
+            while left > 0 {
+                let take = left.min(rate - self.phase);
+                self.sum += sample * take as f32;
+                self.phase += take;
+                left -= take;
+                if self.phase == rate {
+                    self.frame.push(self.sum / rate as f32);
+                    self.sum = 0.;
+                    self.phase = 0;
+                    if self.frame.len() == FRAME {
+                        let time = now - (data.len() - i - 1) as f64 / rate as f64;
+                        process(self.frame.as_mut_slice().try_into().unwrap());
+                        if self.analyze(time, s) {
+                            emit(self);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    /// Complete a partial device callback, then drain the echo filter in
+    /// 16 kHz frames. Never feed 16 kHz padding through a 44.1/48 kHz resampler.
+    pub fn drain(
+        &mut self,
+        now: f64,
+        s: &Settings,
+        latency: usize,
+        mut process: impl FnMut(&mut [f32; FRAME]),
+    ) {
+        self.phase = 0;
+        self.sum = 0.;
+        let partial = usize::from(!self.frame.is_empty());
+        for i in (0..latency / FRAME + partial).rev() {
+            self.frame.resize(FRAME, 0.);
+            process(self.frame.as_mut_slice().try_into().unwrap());
+            // The caller flushes once immediately after this short tail.
+            self.analyze(now - (i * FRAME) as f64 / RATE as f64, s);
+        }
+    }
+
+    fn analyze(&mut self, time: f64, s: &Settings) -> bool {
+        let rms = (self.frame.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
+        self.peak = self.peak.max(rms);
+        if rms * 32768. >= s.silence_threshold {
+            if self.speech.is_empty() {
+                self.start = (time - (self.lead.len() + FRAME) as f64 / RATE as f64).max(0.);
+                self.speech.extend(self.lead.drain(..));
+            }
+            self.voiced += FRAME;
+            self.quiet = 0;
+        } else if self.speech.is_empty() {
+            self.lead.extend(self.frame.drain(..));
+            while self.lead.len() > RATE / 5 {
+                self.lead.pop_front();
+            }
+            return false;
+        } else {
+            self.quiet += FRAME;
+        }
+        self.speech.append(&mut self.frame);
+        self.quiet >= (s.silence_duration * RATE as f32) as usize
+            || self.speech.len() >= s.record_seconds as usize * RATE
+    }
+
+    pub fn idle(&self, s: &Settings) -> bool {
+        !self.speech.is_empty()
+            && self
+                .last
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs_f32(s.silence_duration))
+    }
+
+    pub fn flush(&mut self, source: usize, speaker: &str) -> Option<Clip> {
+        let mut samples = std::mem::take(&mut self.speech);
+        let voiced = std::mem::take(&mut self.voiced);
+        let quiet = std::mem::take(&mut self.quiet);
+        self.lead.clear();
+        if voiced < FRAME * 3 {
+            return None;
+        }
+        samples.truncate(samples.len().saturating_sub(quiet.saturating_sub(RATE / 5)));
+        if samples.len() < RATE {
+            samples.resize(RATE, 0.);
+        }
+        Some(Clip {
+            source,
+            speaker: speaker.to_owned(),
+            samples,
+            at: self.start,
+            duration: voiced as f64 / RATE as f64,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn resamples_split_callbacks_and_flushes_on_silence() {
+        for rate in [8000, 16000, 44100, 48000] {
+            let mut gate = Gate::default();
+            let mut clips = vec![];
+            let s = Settings::default();
+            for level in [0., 0.15, 0.] {
+                for data in vec![level; rate as usize].chunks(137) {
+                    gate.push(
+                        data,
+                        rate,
+                        2.,
+                        &s,
+                        |_| {},
+                        |g| clips.extend(g.flush(MIC, "Me")),
+                    );
+                }
+            }
+            assert_eq!(clips.len(), 1);
+            assert_eq!(clips[0].duration, 1.);
+            assert_eq!(clips[0].samples.len(), RATE * 14 / 10);
+            assert!(gate.flush(MIC, "Me").is_none());
+        }
+    }
+    #[test]
+    fn long_speech_is_bounded_and_stop_flushes_once() {
+        let mut gate = Gate::default();
+        let s = Settings {
+            record_seconds: 3,
+            ..Settings::default()
+        };
+        let mut clips = vec![];
+        gate.push(
+            &vec![0.4; RATE * 4],
+            16000,
+            4.,
+            &s,
+            |_| {},
+            |g| clips.extend(g.flush(SYSTEM, "A")),
+        );
+        clips.extend(gate.flush(SYSTEM, "B"));
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0].duration, 3.);
+        assert_eq!(clips[1].at, 3.);
+        assert_eq!(clips[1].speaker, "B");
+        assert!(gate.flush(SYSTEM, "B").is_none());
+    }
+}

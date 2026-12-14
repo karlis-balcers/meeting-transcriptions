@@ -1,0 +1,30 @@
+[package]
+name = "meeting-transcriptions"
+version = "3.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+cpal = "0.18.2"
+crossbeam-channel = "0.5"
+dirs = "6"
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+hound = "3.5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "native-tls"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sonora = "0.3.0"
+tempfile = "3"
+whisper-rs = "0.16"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Accessibility"] }
+
+[profile.release]
+strip = true
