@@ -241,7 +241,9 @@ impl Transcript {
                 continue;
             }
             match File::create_new(&path) {
-                Ok(_) => {
+                Ok(file) => {
+                    // Windows cannot atomically replace the reservation while its handle is open.
+                    drop(file);
                     let log = Self { path, start };
                     log.save(&[])?;
                     return Ok(log);
