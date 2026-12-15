@@ -1,129 +1,89 @@
 # Meeting Transcriptions
 
-Near real-time transcription of both sides of a call: your microphone and whatever comes out of your speakers (the people on the other side of Teams/Zoom/Meet). Everyone who talks shows up as a node in a circle, the live transcript runs in the middle, and the app builds a profile with stats for each speaker over time.
+A Rust desktop app for live meeting transcripts. Record your microphone, the sound playing through your speakers or headphones, or both. The default engine runs multilingual Whisper Base on your computer.
 
-Optionally, local AI ([Laya](https://pypi.org/project/laya/) by default, or Ollama) runs live checks on every line: mood of each speaker, a fact check, and any custom checks you write yourself. Nothing of that leaves your machine.
+## Start a meeting
 
-![speakers in a circle around the live transcript](docs/screenshot.png)
+1. Download the matching **3.x** ZIP from [Releases](https://github.com/karlis-balcers/meeting-transcriptions/releases) or use a local build in `dist/`. Older 2.x downloads use the previous engine.
+2. On **macOS 14.6+** (Apple Silicon), unzip and drag `MeetingTranscriptions.app` to Applications. On **Windows 10/11 x64**, extract the entire folder and open `MeetingTranscriptions.exe`. Keep `ggml-base.bin` beside the Windows executable.
+3. Leave both sources on for a call, or click **Microphone + system audio** to change them. Choose **Start recording** and grant the requested permissions. Pause briefly to see text appear. With both sources on, **Auto echo cancellation** is enabled by default.
 
-## Install
+The ZIP includes the model. There is no Python, Godot, PyTorch, BlackHole, API key or development tool to install. Builds are unsigned on Windows and ad-hoc signed on macOS, so the OS may ask you to confirm the app. **Try a demo without audio** uses scripted text in a temporary folder and leaves your real profiles alone.
 
-No Godot or Python needed, the release is a normal app with everything inside.
+![Compact transcript in demo mode with four turns and two detected questions](docs/screenshot.png)
 
-**Windows** (PowerShell):
+### During a meeting
 
-```powershell
-irm https://raw.githubusercontent.com/karlis-balcers/meeting-transcriptions/main/install.ps1 | iex
-```
+The app opens at 460 × 440 and resizes down to 340 × 210. Minimize it normally or enable **Settings → Minimize when recording starts**. Recording and saving continue in the background. Closing the window ends capture and waits for pending transcripts.
 
-Installs to `%LOCALAPPDATA%\Programs\MeetingTranscriptions` and adds Start menu and Desktop shortcuts. Run it again to update.
+| Control | Effect |
+| --- | --- |
+| **Transcript** | Follows new lines. Scroll up to read earlier speech and scroll back to the bottom to resume following. Use the copy icon for the full speaker-labelled text. |
+| **Questions** or **Cmd+K** on Mac, **Ctrl+K** on Windows | Review spoken questions or type your own and press Enter. Click a speaker timestamp to jump to the transcript. Escape returns to the transcript. |
+| **Details** | Check audio levels, device names, echo cancellation and live checks. Click a speaker here or in the transcript to rename them. |
+| **Microphone icon** | Mutes or unmutes your mic for transcription only. Your conference app is unaffected. |
+| **… → Split now** or **S** | Transcribes speech buffered so far without ending the recording. |
+| **… → Reset recording** | Saves this meeting and starts a fresh one using the same streams and model. The microphone stays muted if already muted. |
+| **Stop** | Ends capture. **Statistics** replaces **Details**. Review talk time, pace and questions. Select a speaker for turns, topics and interruptions. |
+| **… → Open folder** | Opens your transcript folder, normally Documents → Meeting Transcriptions. |
 
-**macOS** (Apple Silicon):
+The default speech limit is 12 seconds per segment. Silence, Split and a Teams speaker change can end one earlier. On Windows the app looks for the active speaker in Teams compact view. Other calls use **Remote**. Speaker attribution and statistics are estimates.
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/karlis-balcers/meeting-transcriptions/main/install.sh | bash
-```
+Each meeting writes a Markdown transcript, a separate `-stats.json` file and updates `speaker-profiles.json`. Meetings started in the same second have distinct filenames. Raw audio stays in memory. Start a **New recording** while an earlier meeting finishes saving if needed.
 
-Installs `MeetingTranscriptions.app` to `/Applications` (or `~/Applications`). The app isn't notarized, so the script removes the download quarantine flag for you. For the other side of the call you need BlackHole, see below. Intel Macs: run from source for now.
+### Questions and live answers
 
-Or grab the zip yourself from the [Releases](https://github.com/karlis-balcers/meeting-transcriptions/releases) page. Then press **Start**. No API key or subscription needed: the first time, the app sets up local transcription ([Parakeet Redux](https://huggingface.co/moondream/parakeet-redux), about 1 GB with PyTorch) and starts recording when it's ready.
+- **By default**, the app finds spoken questions using punctuation and common English question openings. It shows a nearby reply or an earlier keyword match. Typed questions search the transcript for matching statements. These are quotes that may help answer a question.
+- **For generated replies**, enable **Settings → AI answers to questions** before recording. Configure a running Ollama or OpenAI-compatible chat server. Choose **Auto-answer** for others, yourself, everyone or **Typed only**. Automatic drafts appear below the question in the transcript and in **Questions**. Typed questions work during and after a meeting.
+- **Privacy** — The answer service receives the question, recent transcript lines, configured context and, for typed questions, a matching earlier excerpt if available. Typed questions and drafts stay out of the saved and copied transcript, statistics and profiles. They clear on reset, a new meeting or exit. The demo uses local matches only. Suggestions can be wrong or unavailable if the server is busy.
 
-## How it's built
+### Using speakers without duplicate transcripts
 
-- **UI: Godot 4.4 (GDScript)** in `ui/`. A 2D scene with the speaker circle, transcript, a speaker sidebar with stats and mood over time, an insights feed, settings and saved profiles.
-- **Engine: Python 3.11+** in `engine/`. Audio capture, transcription and speaker detection are restored from the last Python version (commit `c1d41bc`, before the Go rewrite), because that's the part that worked well. On top of it the engine adds per-speaker stats, saved profiles and the local AI checks.
-- They talk over a localhost socket (newline-delimited JSON on `127.0.0.1:47321`). The UI starts the engine by itself and the engine quits when the UI closes.
+Leave **Microphone**, **System audio** and **Auto echo cancellation** checked in the audio panel. The app uses the captured playback as a reference and filters its delayed echo out of the microphone before speech detection. The system track stays unchanged. This works locally even when transcription uses a server. It adds about 60 ms of microphone buffering.
 
-Why this split: the hard platform parts (WASAPI loopback on Windows, Teams UI automation for speaker names, OpenAI audio upload) already worked in Python, and Godot gives a proper 2D canvas that runs the same on Windows and macOS.
+The filter uses [Sonora’s Rust implementation of WebRTC AEC3](https://docs.rs/sonora-aec3/) to adapt to the sound reaching the mic. You can speak over a video or another participant. Loud, distorted playback and strong room reflections can still cause leakage. If your voice sounds clipped with headphones, switch off **Auto echo cancellation** before recording. With just one source enabled the filter is bypassed.
 
-## What it does
+### Audio troubleshooting
 
-- Records mic + output device, cuts chunks on silence (or on a speaker change in Teams, or when you press **Split** / `S`), transcribes them on your own computer with [Parakeet Redux](https://huggingface.co/moondream/parakeet-redux) (or OpenAI / any OpenAI-compatible server if you pick that) and filters the usual hallucinations ("thanks for watching", URLs...).
-- Local transcription with Parakeet Redux, a 180 MB 1.58-bit version of NVIDIA's Parakeet TDT 0.6B v3 that runs through the `moondream` package. It recognizes 25 European languages by itself (Latvian, English, Russian, German, Lithuanian, Estonian...). Like Laya, it gets its own venv in the settings folder (`parakeet/venv`, made with uv, PyTorch included) and runs as a small local server on `127.0.0.1:8766` that speaks the OpenAI transcription API. The install picks the CUDA build of PyTorch when there's an NVIDIA GPU. **Run on** `auto` tries the NVIDIA GPU (CUDA), then the Apple GPU (MPS), then the CPU, and drops to the CPU when a GPU can't run the model (old card, driver trouble); the setup log says why. If the venv ended up with the CPU-only PyTorch although there's an NVIDIA GPU (an older uv on PATH does that), Install / Start swaps in the CUDA build that matches the driver. On a CPU where the 1.58-bit kernels aren't available it loads the full Parakeet TDT 0.6B v3 instead (about 2.5 GB, slower). Windows x64, Apple silicon Macs and Linux x64 only (its runtime has no Intel Mac build).
-- Speaker names: your mic is you; the remote side gets the active speaker name from Microsoft Teams on Windows (same as the Python version). When that's not available (macOS, other apps) the remote side is one speaker called "Remote", and you can **rename** it in the sidebar. Renaming into an existing name merges the two.
-- Writes the transcript as Markdown to your output folder (`transcription-YYYYMMDD_HHMMSS.md`), the same format as before, plus a `-stats.json` next to it.
-- Live stats per speaker: talk time and share, turns, words, pace (wpm), questions, interruptions, filler words, longest turn, topics. Lines between speakers show who answers whom.
-- Speaker profiles across meetings in `<output folder>/speaker-profiles.json`: meetings, total talk time, average share, pace, questions per meeting, usual mood and topics. See them under **Profiles**. There you can also set a profile picture for anyone (**Set picture...**), which then shows inside their bubble. Pictures are cropped to a circle and kept in the app's own data folder under `avatars/`.
-- Each bubble shows the speaker's current mood as an emoji (😄 happy, 🤩 excited, 🙂 positive, 😌 calm, 😐 neutral, 😕 confused, 😟 anxious, 😢 sad, 😤 frustrated, 😠 angry). The mood comes from the local AI (Laya picks one of these ten).
-- Local AI checks (optional): mood per line (shown as the color ring around the speaker and a mood line in the sidebar), fact check (from the model's own knowledge, no internet), and your own yes/no checks with a name, color and who they apply to (everyone, others, me). Default custom check example: "Action item".
-- Settings > Local AI: pick the server type, and the buttons below it say exactly what they do for that type (Install Laya / Install Ollama, Download the model, Start the server, Check if it's running, Test with a sample line, which times a short line and one with a full window of earlier lines and compares them with the timeout; hover for details). For Ollama there's a list of suggested models. Install sets up the server type you picked:
-  - `laya` (default): [Laya](https://pypi.org/project/laya/) is a small local decision model. It answers all checks for a line in one fast pass, in 100+ languages (Latvian too). Install gets [uv](https://docs.astral.sh/uv/), which brings its own Python, creates a venv in the settings folder (`laya/venv`), runs `pip install "laya[serve]"` (PyTorch included, about 1 GB, or the CUDA build of PyTorch, about 2.5 GB, when there's an NVIDIA GPU) and downloads the model. If Laya was installed with the CPU-only PyTorch and there's an NVIDIA GPU, pressing Install again swaps it for the GPU build. The engine then runs `laya-serve` on `127.0.0.1:8765` and starts it again when the app opens. It's very good at mood and yes/no checks. For fact checks it can only flag a line as "probably wrong", it can't tell you the right answer.
-  - `ollama`: installs Ollama (winget or the installer on Windows, Homebrew or the app download on macOS), starts it and downloads the model (`llama3.2:3b` by default). Slower, but better fact checks with a short explanation.
-  - `openai`: any OpenAI-compatible local server (llama.cpp server, LM Studio). Set the URL.
+- **macOS** uses a Core Audio tap. In System Settings → Privacy & Security, check Microphone and Screen & System Audio Recording. If the playback device also presents a mic on the same Core Audio device, choose a separate playback endpoint. The app rejects ambiguous devices to avoid recording the mic twice.
+- **Windows** uses WASAPI loopback. Enable microphone access for desktop apps and select the playback device your call actually uses.
+- If a device disappears, stop, open **… → Audio sources → Refresh** and choose **System default** or another device. For a quick mic test, turn off **System audio**. Watch the meters in **Details**. If the meter moves but speech is missed, lower the threshold under **Settings → Speech detection & filtering**.
+- A source build without a bundled model offers **Download speech model**. This retrieves one pinned [multilingual Whisper Base model](https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin) of about 148 MB. The app verifies SHA-256 before using it. Subsequent launches work offline.
 
-  While it installs, the status line shows the step, progress and elapsed time, and **Show setup log** shows everything the installer prints (uv, pip, winget, the model download), like a small terminal. The same log is saved as `local-ai-setup.log` in the settings folder.
-- Answer AI (optional, off by default): when someone else asks a question, a chat model drafts a short answer for you in the insights feed, using the extra context you gave it (your role, the project, numbers). Ollama on your machine, or any OpenAI-compatible server. No summaries or assistant panels beyond that.
+## Settings and migration
 
-## Run it from source
+The app reads the previous `settings.json` when `settings-rust.json` is absent. It keeps compatible names, language, folder, filters, server and insight settings. The previous file is untouched. Check devices again after upgrading. Automatic recording is off on migration. A comma-separated legacy language list uses the first language. Set `auto` for language detection or a language code such as `lv` or `en` for short lines.
 
-You need Python 3.11+ and Godot 4.4+.
+| Platform | Settings folder |
+| --- | --- |
+| macOS | `~/Library/Application Support/MeetingTranscriptions/` |
+| Windows | `%APPDATA%\MeetingTranscriptions\` |
 
-- **Windows**: double-click `run_win.bat`. First run creates `.venv` and installs `requirements.txt`. Godot must be on `PATH` (`winget install GodotEngine.GodotEngine`) or set `GODOT=C:\path\to\Godot.exe`.
-- **macOS**: `./run.sh`. It installs `portaudio` with Homebrew if needed. Godot from `brew install --cask godot` or set `GODOT=/path/to/Godot`.
+- Local Whisper replaces the managed Parakeet/PyTorch runtime. The app uses [whisper-rs](https://docs.rs/whisper-rs/) with statically linked whisper.cpp on CPU. Existing Parakeet environments, older profile pictures and pasted keys are left in place. Set pictures again under **… → Speaker profiles**. Old Python `.env` files are no longer imported.
+- Choose **OpenAI compatible** only if you intend to send audio to the configured endpoint. Enter the base URL including `/v1`, model and the name of a key environment variable. An empty URL selects OpenAI and requires a key. Custom hosts use a dedicated variable, or an empty variable for an unauthenticated local server. The app never copies a pasted API key.
+- **Live checks** can use a running Ollama, Laya or OpenAI-compatible server for mood, possible factual issues and custom yes/no questions. **AI answers to questions** uses Ollama or an OpenAI-compatible chat server. Both features send transcript text and context to the selected server. They are off by default on fresh installs. Start optional servers separately. The app no longer manages their installation. Treat model suggestions as unverified.
 
-Then press **Start** (the first time it installs local transcription, see above).
+## Build from source
 
-If you used the Python version, your old `.env` (name, language, keywords, folders, audio tuning, filters, API key) is imported on the first run.
+Packaged users can skip this section. Developers need current stable [Rust](https://rustup.rs/) and CMake. Cargo resolves Rust dependencies from `Cargo.lock`.
 
-Want to see the UI without a mic or API key? Run the engine in demo mode and then open the UI:
+- macOS needs Xcode Command Line Tools (including libclang). Install CMake with `brew install cmake`. Run `./run.sh`.
+- Windows needs Visual Studio Build Tools with **Desktop development with C++**, the Windows SDK, CMake and LLVM with libclang. Run `run_win.bat`. Set `LIBCLANG_PATH` to the LLVM bin directory if it is outside the standard location.
 
-```sh
-python -m engine --demo
-godot --path ui
-```
-
-### Capturing the other side on macOS
-
-macOS has no loopback capture out of the box, same as with the Python version. Install [BlackHole](https://existential.audio/blackhole/) (2ch), create a Multi-Output Device in *Audio MIDI Setup* with your speakers/headphones + BlackHole, use it as system output, and pick BlackHole as the output capture device in the top bar. Give Godot (or the app) microphone permission when macOS asks.
-
-## Settings
-
-Stored as JSON in `%APPDATA%\MeetingTranscriptions\settings.json` (Windows) or `~/Library/Application Support/MeetingTranscriptions/settings.json` (macOS). Everything is editable in the Settings window:
-
-- General: your name, languages (comma list, the top bar lets you pick per meeting), auto start, name for the unknown remote speaker, Teams window match.
-- Three AI roles, each with its own server URL, API key environment variable (leave empty for local servers), model and knowledge:
-  - Transcription AI: `parakeet` (default, local, no key) with Install / Start / Check buttons and **Run on** (auto, cuda, mps, cpu). Or `openai`: OpenAI itself (empty URL, needs a key) or any OpenAI-compatible speech-to-text server (a local Speaches / faster-whisper server, Groq...). For `openai` the knowledge = keywords, the hard words it should expect (Parakeet takes no hints), and the key can be pasted or read from the variable (`OPENAI_API_KEY` by default). Settings from before this switch move from OpenAI to Parakeet; if you had your own server URL set, you stay on it.
-  - Checks AI: Laya (default), Ollama or OpenAI-compatible, for mood, fact and custom checks. Knowledge = extra context sent with every check. Install / download / start / check / test buttons.
-  - Answer AI: Ollama or OpenAI-compatible, drafts answers to questions. Knowledge = extra context it answers from, plus the answer instruction and whose questions to answer. Same setup buttons for Ollama.
-- Audio: max chunk length, silence threshold and duration, frame size.
-- Folders: where transcripts, stats and profiles go (any folder you like), and the temp audio folder.
-- Filtering: extra exact / prefix / contains / regex rules.
-- Transcription timeouts and retries, mood and fact check toggles and instructions sit with their AI.
-- Custom checks: add, edit, color and delete your own checks.
-- Logging: level and rotation. Logs go to `<output folder>/logs`.
-
-## Build a release
-
-Push a version tag and GitHub Actions does it (`.github/workflows/release.yml`): it builds the Windows and macOS apps and publishes them as a GitHub Release, which is what the install scripts download.
+The launchers prefer a local packaged app when available. Run `cargo run --release --locked` to build directly. For a no-device UI demo use `cargo run --release --locked -- --demo`.
 
 ```sh
-git tag v2.0.0
-git push origin v2.0.0
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```
 
-To build locally instead:
+Unit tests use synthetic samples, temporary folders and a loopback HTTP server. UI tests cover the minimum window, keyboard input, jumping to a transcript quote and delayed answers. The reset test holds an earlier request open, checks that the new meeting starts and verifies that muted speech and delayed results cannot leak into it.
 
-```sh
-python -m pip install -r requirements-build.txt
-python build.py --godot <path to Godot 4.4 executable> --zip
-```
+After building the macOS package, run `cargo test --release --locked speech_overlap -- --ignored --nocapture` to reproduce the speaker-bleed case with two synthesized voices, simulated room reflections and the bundled model. This test uses macOS speech synthesis and reads no microphone input.
 
-Run it on the platform you build for. It bundles the engine with PyInstaller and exports the Godot project with `ui/export_presets.cfg` (needs Godot export templates). Result in `dist/windows/` or `dist/macos/MeetingTranscriptions.app`, with the engine sidecar inside.
+### Create an offline package
 
-## Develop
+Run `./packaging/macos.sh` or `.\packaging\windows.ps1` on the target OS. Both build a release, verify the model, exercise local inference and create a ZIP in `dist/`. The optional `install.sh` and `install.ps1` scripts use a local ZIP if present, otherwise the latest checksummed release. They preserve the previous installation and refuse to interrupt a running meeting.
 
-```sh
-python -m unittest discover -s tests -t .            # engine tests, no audio device needed
-python -m engine --port 47321                         # run the engine alone, logs to the console
-godot --headless --path ui -s res://tests/smoke.gd    # UI smoke test against a running (demo) engine
-```
-
-Layout:
-
-- `engine/session.py` recording pipeline (restored flow from `transcribe.py`)
-- `engine/audio_capture.py`, `speaker_detection.py`, `transcriber.py`, `transcript_filter.py` restored from the Python version
-- `engine/profiles.py` live stats and saved profiles
-- `engine/parakeet.py` Parakeet install and server control, `engine/parakeet_server.py` the local transcription server (runs in Parakeet's venv)
-- `engine/checks.py` local AI checks, `engine/laya.py` Laya install and client, `engine/llm.py` Ollama / OpenAI-style client and Ollama install
-- `engine/server.py` socket protocol, `engine/demo.py` scripted demo meeting
-- `ui/scripts/stage.gd` the speaker circle, `main.gd` app shell, `engine_client.gd` socket + engine launcher, `settings_dialog.gd`, `speaker_panel.gd`, `profiles_dialog.gd`, `avatars.gd` (profile pictures)
+The Tests workflow runs on both OSes. The Release workflow builds both packages. Manual runs produce artifacts. Pushing a version tag publishes the packages and checksums. Before release, test real microphone and playback permissions on each OS, then mute, split, reset during speech, stop, and check both saved transcripts. Verify Teams compact-view naming on Windows.

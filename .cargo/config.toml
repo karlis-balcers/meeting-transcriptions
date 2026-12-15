@@ -1,0 +1,9 @@
+[env]
+GGML_NATIVE = "OFF"
+MACOSX_DEPLOYMENT_TARGET = "14.6"
+# Keep Whisper's native code on the same static MSVC runtime as Rust.
+CMAKE_POLICY_DEFAULT_CMP0091 = "NEW"
+CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

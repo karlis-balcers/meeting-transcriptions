@@ -1,0 +1,744 @@
+use crate::{
+    audio::{self, Clip, Gate, Input, MIC, SYSTEM},
+    echo::{Echo, TAIL},
+    insights,
+    settings::Settings,
+    speech::{Filter, RATE, Speech},
+    store::{Line, Transcript},
+};
+use anyhow::{Context, Result, bail};
+use chrono::Local;
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, select, unbounded};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+pub enum Event {
+    Started(u64, PathBuf),
+    Levels(u64, [f32; 2], String),
+    Line(u64, Line),
+    Rename(u64, String, String),
+    Answer(u64, usize, Option<Result<String>>),
+    Warning(u64, String),
+    Stopped(u64),
+    Done(u64, Result<PathBuf>),
+}
+
+enum Work {
+    Audio(Clip),
+    Text(Line),
+    Rename(String, String),
+    Finish(f64, String),
+}
+
+#[derive(Clone)]
+struct Engine {
+    settings: Arc<Settings>,
+    speech: Option<Speech>,
+    events: Sender<Event>,
+}
+
+pub fn start(
+    id: u64,
+    s: Settings,
+    local: Option<Speech>,
+    demo: bool,
+    events: Sender<Event>,
+) -> Sender<Input> {
+    let (tx, rx) = unbounded();
+    let callback = tx.clone();
+    thread::spawn(move || {
+        let start = || -> Result<_> {
+            s.validate()?;
+            Filter::new(&s)?;
+            let speech = if demo {
+                None
+            } else if s.local() {
+                Some(local.context("Load the local speech model first.")?)
+            } else {
+                Some(Speech::server(&s)?)
+            };
+            let engine = Engine {
+                settings: Arc::new(s),
+                speech,
+                events: events.clone(),
+            };
+            let streams = if demo {
+                vec![]
+            } else {
+                audio::open(&engine.settings, &callback)?
+            };
+            let active = engine.begin(id)?;
+            Ok((engine, streams, active))
+        };
+        match start() {
+            Err(e) => {
+                let _ = events.send(Event::Done(id, Err(e)));
+            }
+            Ok((engine, streams, active)) => {
+                #[cfg(windows)]
+                let (_keep, stop) = bounded::<()>(0);
+                #[cfg(windows)]
+                if !demo && engine.settings.system && !engine.settings.teams_window_name.is_empty()
+                {
+                    crate::teams::watch(callback, stop, engine.settings.teams_window_name.clone());
+                }
+                engine.capture(rx, active, demo);
+                drop(streams);
+            }
+        }
+    });
+    tx
+}
+
+struct Active {
+    id: u64,
+    tx: Sender<Work>,
+    since: Instant,
+    gates: [Gate; 2],
+    echo: Option<Echo>,
+    speakers: [String; 2],
+    title: String,
+}
+impl Active {
+    fn push(&mut self, src: usize, rate: u32, data: &[f32], s: &Settings) -> Result<()> {
+        let mut result = Ok(());
+        let echo = &mut self.echo;
+        let delay = if src == MIC && echo.is_some() {
+            TAIL as f64 / RATE as f64
+        } else {
+            0.
+        };
+        self.gates[src].push(
+            data,
+            rate,
+            self.since.elapsed().as_secs_f64() - delay,
+            s,
+            |frame| {
+                if let Some(echo) = echo {
+                    if src == SYSTEM {
+                        echo.render(frame);
+                    } else {
+                        echo.capture(frame);
+                    }
+                }
+            },
+            |g| {
+                if let Some(clip) = g.flush(src, &self.speakers[src])
+                    && result.is_ok()
+                {
+                    result = enqueue(&self.tx, clip);
+                }
+            },
+        );
+        result
+    }
+
+    fn flush_mic(&mut self, s: &Settings) -> Result<()> {
+        // Deliver the last delayed microphone samples to the old meeting.
+        if let Some(echo) = &mut self.echo {
+            self.gates[MIC].drain(self.since.elapsed().as_secs_f64(), s, TAIL, |frame| {
+                echo.capture(frame)
+            });
+        }
+        self.flush(MIC)
+    }
+
+    fn flush(&mut self, source: usize) -> Result<()> {
+        if let Some(clip) = self.gates[source].flush(source, &self.speakers[source]) {
+            enqueue(&self.tx, clip)?;
+        }
+        Ok(())
+    }
+    fn split(&mut self, s: &Settings) -> Result<()> {
+        self.flush_mic(s)?;
+        self.flush(SYSTEM)
+    }
+    fn finish(mut self, events: &Sender<Event>, s: &Settings) {
+        if let Err(e) = self.split(s) {
+            let _ = events.send(Event::Warning(self.id, e.to_string()));
+        }
+        let _ = events.send(Event::Stopped(self.id));
+        // Closing metadata goes behind the last audio even when recognition is saturated.
+        let end = Work::Finish(self.since.elapsed().as_secs_f64(), self.title);
+        if let Err(TrySendError::Full(end)) = self.tx.try_send(end) {
+            thread::spawn(move || {
+                let _ = self.tx.send(end);
+            });
+        }
+    }
+}
+
+fn enqueue(tx: &Sender<Work>, clip: Clip) -> Result<()> {
+    match tx.try_send(Work::Audio(clip)) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(_)) => {
+            bail!("Transcription fell behind. Last segment lost. Choose a faster engine.")
+        }
+        Err(TrySendError::Disconnected(_)) => bail!("Transcription worker stopped."),
+    }
+}
+
+impl Engine {
+    fn begin(&self, id: u64) -> Result<Active> {
+        let log = Transcript::create(Path::new(&self.settings.output_dir), Local::now())
+            .context("Cannot create the transcript. Check your output folder.")?;
+        let path = log.path.clone();
+        let (tx, rx) = bounded(32);
+        let engine = self.clone();
+        let _ = self.events.send(Event::Started(id, path.clone()));
+        thread::spawn(move || {
+            let result = engine.write(id, log, rx).map(|_| path);
+            let _ = engine.events.send(Event::Done(id, result));
+        });
+        Ok(Active {
+            id,
+            tx,
+            since: Instant::now(),
+            gates: Default::default(),
+            echo: (self.settings.echo_cancellation
+                && self.settings.mic
+                && self.settings.system
+                && self.speech.is_some())
+            .then(Echo::new),
+            speakers: [
+                self.settings.your_name.clone(),
+                self.settings.remote_speaker_name.clone(),
+            ],
+            title: String::new(),
+        })
+    }
+
+    fn capture(&self, rx: Receiver<Input>, mut active: Active, demo: bool) {
+        let s = &self.settings;
+        let mut muted = false;
+        let mut tick = Instant::now();
+        let mut sample_index = 0;
+
+        let mut run = || -> Result<()> {
+            loop {
+                // Audio and controls share a FIFO. A reset is an ordered boundary,
+                // even if callbacks are running while the button is pressed.
+                match rx.recv_timeout(Duration::from_millis(40)) {
+                    Ok(Input::Frame(src, rate, data)) if src != MIC || !muted => {
+                        active.push(src, rate, &data, s)?;
+                    }
+                    Ok(Input::Reset(id)) => {
+                        let next = match self.begin(id) {
+                            Ok(next) => next,
+                            Err(e) => {
+                                let _ = self.events.send(Event::Done(id, Err(e)));
+                                continue;
+                            }
+                        };
+                        let previous = std::mem::replace(&mut active, next);
+                        active.speakers[SYSTEM] = previous.speakers[SYSTEM].clone();
+                        active.title = previous.title.clone();
+                        previous.finish(&self.events, s);
+                        sample_index = 0;
+                    }
+                    Ok(Input::Split) => active.split(s)?,
+                    Ok(Input::Mute(value)) => {
+                        if !muted {
+                            active.flush_mic(s)?;
+                        }
+                        active.gates[MIC] = Gate::default();
+                        // Clear the delayed raw mic and any stale playback on unmute.
+                        if active.echo.is_some() {
+                            active.echo = Some(Echo::new());
+                        }
+                        muted = value;
+                    }
+                    #[cfg(windows)]
+                    Ok(Input::Speaker(name, title)) => {
+                        let new = if name.is_empty() {
+                            s.remote_speaker_name.clone()
+                        } else {
+                            name
+                        };
+                        if active.speakers[SYSTEM] != new {
+                            active.flush(SYSTEM)?;
+                            active.gates[SYSTEM] = Gate::default();
+                        }
+                        active.speakers[SYSTEM] = new;
+                        if !title.is_empty() {
+                            active.title = title;
+                        }
+                    }
+                    Ok(Input::Rename(old, new)) => {
+                        if active.tx.try_send(Work::Rename(old, new)).is_err() {
+                            let _ = self.events.send(Event::Warning(
+                                active.id,
+                                "Busy. Try renaming again.".into(),
+                            ));
+                        }
+                    }
+                    Ok(Input::Fault(msg)) => bail!(msg),
+                    Ok(Input::Stop) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                        break;
+                    }
+                    _ => {}
+                }
+                if tick.elapsed() >= Duration::from_millis(80) {
+                    tick = Instant::now();
+                    let mut levels = [0.; 2];
+                    for (src, level) in levels.iter_mut().enumerate() {
+                        if active.gates[src].idle(s) {
+                            active.flush(src)?;
+                        }
+                        *level = std::mem::take(&mut active.gates[src].peak);
+                    }
+                    if demo && active.since.elapsed().as_secs_f64() >= sample_index as f64 * 2.5 {
+                        let (name, text) = DEMO[sample_index % DEMO.len()];
+                        sample_index += 1;
+                        let me = name == "Me";
+                        if !muted || !me {
+                            levels[usize::from(!me)] = 0.1;
+                            let _ = active.tx.try_send(Work::Text(Line {
+                                name: name.into(),
+                                text: text.into(),
+                                at: active.since.elapsed().as_secs_f64(),
+                                me,
+                                duration: text.split_whitespace().count() as f64 / 2.8,
+                                ..Line::default()
+                            }));
+                        }
+                    }
+                    // A minimized window may stop painting. Drop redundant
+                    // meters, never transcript lines or control events.
+                    if self.events.len() < 4
+                        && self
+                            .events
+                            .send(Event::Levels(active.id, levels, active.title.clone()))
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        };
+        if let Err(e) = run() {
+            let _ = self
+                .events
+                .send(Event::Warning(active.id, format!("{e:#}")));
+        }
+        active.finish(&self.events, s);
+    }
+
+    fn write(&self, id: u64, log: Transcript, rx: Receiver<Work>) -> Result<()> {
+        let s = &self.settings;
+        let filter = Filter::new(s)?;
+        let mut aliases = HashMap::<String, String>::new();
+        let mut lines = Vec::<Line>::new();
+        let mut partial = false;
+        let mut next = 0;
+        let (advisor, notes) = self.advisor(id);
+        let answers = self.answers(id);
+        loop {
+            let work = select! {
+                recv(notes)->res=>{
+                    if let Ok(note)=res && let Some(l)=lines.iter_mut().find(|l|l.id==note.id) {
+                        *l=Line{name:l.name.clone(),..note};
+                        let _=self.events.send(Event::Line(id,l.clone()));
+                    }
+                    continue;
+                },
+                recv(rx)->msg=>msg.context("Missing end of recording")?,
+            };
+            let mut line = match work {
+                Work::Finish(duration, title) => {
+                    log.finish(&lines, duration, &title)?;
+                    if partial {
+                        bail!(
+                            "Some speech could not be transcribed. Partial transcript saved to {}",
+                            log.path.display()
+                        );
+                    }
+                    return Ok(());
+                }
+                Work::Rename(old, new) => {
+                    for l in &mut lines {
+                        if l.name == old {
+                            l.name = new.clone();
+                        }
+                    }
+                    for value in aliases.values_mut() {
+                        if *value == old {
+                            *value = new.clone();
+                        }
+                    }
+                    let _ = self
+                        .events
+                        .send(Event::Rename(id, old.clone(), new.clone()));
+                    aliases.insert(old, new);
+                    if let Err(e) = log.save(&lines) {
+                        let _ = self
+                            .events
+                            .send(Event::Warning(id, format!("Cannot save rename: {e}")));
+                    }
+                    continue;
+                }
+                Work::Text(line) => line,
+                Work::Audio(clip) => {
+                    let result = self
+                        .speech
+                        .as_ref()
+                        .context("No speech engine")?
+                        .recognize(&clip.samples, s);
+                    let text = match result {
+                        Err(e) => {
+                            partial = true;
+                            let _ = self
+                                .events
+                                .send(Event::Warning(id, format!("Segment failed: {e:#}")));
+                            continue;
+                        }
+                        Ok(t) if filter.accepts(s, &t) => t,
+                        Ok(_) => continue,
+                    };
+                    Line {
+                        name: clip.speaker,
+                        me: clip.source == MIC,
+                        at: clip.at,
+                        duration: clip.duration,
+                        text,
+                        ..Line::default()
+                    }
+                }
+            };
+            if let Some(name) = aliases.get(&line.name) {
+                line.name = name.clone();
+            }
+            line.id = next;
+            next += 1;
+            let position = lines.partition_point(|l| l.at <= line.at);
+            lines.insert(position, line.clone());
+            // Keep recognized lines visible even if the output volume disappears.
+            let _ = self.events.send(Event::Line(id, line.clone()));
+            if let Err(e) = log.save(&lines) {
+                let _ = self
+                    .events
+                    .send(Event::Warning(id, format!("Cannot save transcript: {e}")));
+            }
+            let reply = answers
+                .as_ref()
+                .filter(|_| insights::should_answer(s, &line));
+            if advisor.is_some() || reply.is_some() {
+                let context = lines[position.saturating_sub(s.llm_context_lines)..=position]
+                    .iter()
+                    .map(Line::format)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if let Some(tx) = reply {
+                    let _ = self.events.send(Event::Answer(id, line.id, None));
+                    if tx.try_send((line.id, context.clone())).is_err() {
+                        let _ = self.events.send(Event::Answer(
+                            id,
+                            line.id,
+                            Some(Err(anyhow::anyhow!("Answer queue full. Ask again below."))),
+                        ));
+                    }
+                }
+                if let Some(tx) = &advisor {
+                    let _ = tx.try_send((line, context));
+                }
+            }
+        }
+    }
+
+    // A slow check must not delay a reply. This worker also completes the
+    // last question after Stop without holding up saving or the next meeting.
+    fn answers(&self, id: u64) -> Option<Sender<(usize, String)>> {
+        if self.speech.is_none()
+            || !self.settings.answer_enabled
+            || self.settings.answer_applies_to == "manual"
+        {
+            return None;
+        }
+        let (tx, rx) = bounded::<(usize, String)>(3);
+        let s = self.settings.clone();
+        let events = self.events.clone();
+        thread::spawn(move || {
+            for (line_id, context) in rx {
+                let answer = insights::answer(&s, &context, false);
+                if events
+                    .send(Event::Answer(id, line_id, Some(answer)))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Some(tx)
+    }
+
+    fn advisor(&self, id: u64) -> (Option<Sender<(Line, String)>>, Receiver<Line>) {
+        if self.speech.is_none() || !self.settings.llm_enabled {
+            return (None, crossbeam_channel::never());
+        }
+        let (tx, rx) = bounded::<(Line, String)>(3);
+        let (notes, results) = unbounded();
+        let s = self.settings.clone();
+        let events = self.events.clone();
+        thread::spawn(move || {
+            for (mut line, context) in rx {
+                if let Err(e) = insights::checks(&s, &mut line, &context) {
+                    let _ = events.send(Event::Warning(id, format!("Live checks: {e}")));
+                }
+                if notes.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        (Some(tx), results)
+    }
+}
+
+const DEMO: [(&str, &str); 6] = [
+    ("Me", "Where do we stand on the new reporting view?"),
+    (
+        "Anna K",
+        "The data connection is ready. We can start testing on Thursday.",
+    ),
+    ("Tom R", "Will the warehouse be available by then?"),
+    ("Me", "I’ll confirm with the data team this afternoon."),
+    ("Anna K", "I can send you the test accounts before lunch."),
+    ("Tom R", "Great. Let’s check in again on Friday."),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::speech::RATE;
+    use std::{
+        fs,
+        io::{Read, Write},
+        net::TcpListener,
+    };
+    fn read_request(socket: &mut std::net::TcpStream) -> Vec<u8> {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = vec![];
+        loop {
+            let mut data = [0; 4096];
+            let n = socket.read(&mut data).unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&data[..n]);
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+
+                let len = head
+                    .lines()
+                    .find_map(|s| s.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                if buf.len() >= end + 4 + len {
+                    return buf;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn question_server_handles_typed_and_detected_questions_without_blocking_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = Settings {
+            output_dir: dir.path().to_str().unwrap().into(),
+            answer_enabled: true,
+            answer_base_url: format!("http://{}", server.local_addr().unwrap()),
+            ..Default::default()
+        };
+        let (ready, waiting) = bounded(1);
+        let (release, allow) = bounded(1);
+        let service = thread::spawn(move || {
+            for manual in [false, true] {
+                let (mut socket, _) = server.accept().unwrap();
+                let buf = String::from_utf8(read_request(&mut socket)).unwrap();
+                assert!(buf.starts_with("POST /api/chat "));
+                let body: serde_json::Value =
+                    serde_json::from_str(buf.split_once("\r\n\r\n").unwrap().1).unwrap();
+                let sent = body["messages"][1]["content"].as_str().unwrap();
+                assert!(sent.contains("Alex: Testing starts Thursday."));
+                assert_eq!(sent.contains("My question:"), manual);
+                assert_eq!(sent.contains("Private follow-up"), manual);
+                if !manual {
+                    assert!(sent.contains("Robin: Is that confirmed?"));
+                    ready.send(()).unwrap();
+                    allow.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                let body = r#"{"message":{"content":"Check with Alex."}}"#;
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        let (events, rx) = unbounded();
+        let engine = Engine {
+            events,
+            speech: Some(Speech::Server(crate::speech::client(5.).unwrap())),
+            settings: Arc::new(s),
+        };
+        let meeting = engine.begin(1).unwrap();
+        let first = Line {
+            name: "Alex".into(),
+            text: "Testing starts Thursday.".into(),
+            ..Default::default()
+        };
+        meeting.tx.send(Work::Text(first.clone())).unwrap();
+        meeting
+            .tx
+            .send(Work::Text(Line {
+                name: "Robin".into(),
+                text: "Is that confirmed?".into(),
+                ..Default::default()
+            }))
+            .unwrap();
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        meeting.finish(&engine.events, &engine.settings);
+        loop {
+            let evt = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            if let Event::Done(1, path) = evt {
+                let md = fs::read_to_string(path.unwrap()).unwrap();
+                assert!(md.contains("Is that confirmed?"));
+                assert!(!md.contains("Check with Alex"));
+                break;
+            }
+        }
+        release.send(()).unwrap();
+        let Event::Answer(1, 1, Some(result)) = rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("missing late answer")
+        };
+        assert_eq!(result.unwrap(), "Check with Alex.");
+        let lines = [first];
+        let q = crate::questions::Question::typed("Private follow-up".into(), &lines, true);
+        assert_eq!(
+            insights::answer(&engine.settings, &q.context(&lines, 6), true).unwrap(),
+            "Check with Alex."
+        );
+        service.join().unwrap();
+    }
+
+    #[test]
+    fn finishing_flushes_both_sides_before_the_end_marker() {
+        let (tx, work) = bounded(8);
+        let (events, rx) = unbounded();
+        let mut active = Active {
+            id: 4,
+            tx,
+            since: Instant::now(),
+            gates: Default::default(),
+            echo: None,
+            speakers: ["Me".into(), "Kate".into()],
+            title: "Weekly".into(),
+        };
+        for gate in &mut active.gates {
+            gate.push(
+                &vec![0.1; RATE / 2],
+                RATE as u32,
+                0.5,
+                &Settings::default(),
+                |_| {},
+                |_| panic!("premature split"),
+            );
+        }
+        active.finish(&events, &Settings::default());
+        assert!(matches!(rx.try_recv(), Ok(Event::Stopped(4))));
+        for name in ["Me", "Kate"] {
+            let Work::Audio(clip) = work.try_recv().unwrap() else {
+                panic!("missing final speech")
+            };
+            assert_eq!(clip.speaker, name);
+            assert_eq!(clip.duration, 0.5);
+        }
+        assert!(matches!(work.try_recv(),Ok(Work::Finish(_,title)) if title=="Weekly"));
+    }
+
+    #[test]
+    fn reset_keeps_capture_live_while_old_transcription_is_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = Settings {
+            output_dir: dir.path().to_str().unwrap().into(),
+            transcribe_api: "openai".into(),
+            transcribe_base_url: format!("http://{}/v1", server.local_addr().unwrap()),
+            transcribe_api_key_env: String::new(),
+            ..Settings::default()
+        };
+        let (ready, blocked) = bounded(1);
+        let (release, allow) = bounded(1);
+        let service = thread::spawn(move || {
+            for response in ["before reset", "after reset"] {
+                let (mut socket, _) = server.accept().unwrap();
+                let buf = read_request(&mut socket);
+                assert!(buf.starts_with(b"POST /v1/audio/transcriptions "));
+                assert!(buf.windows(4).any(|w| w == b"RIFF"));
+                if response == "before reset" {
+                    ready.send(()).unwrap();
+                    allow.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                let body = format!(r#"{{"text":"{response}"}}"#);
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        let (events, rx) = unbounded();
+        let engine = Engine {
+            events,
+            speech: Some(Speech::server(&s).unwrap()),
+            settings: Arc::new(s),
+        };
+        let (input, frames) = unbounded();
+        let first = engine.begin(1).unwrap();
+        let worker = thread::spawn(move || engine.capture(frames, first, false));
+        let audio = |src| Input::Frame(src, RATE as u32, vec![0.1; RATE]);
+        input.send(audio(MIC)).unwrap();
+        input.send(Input::Split).unwrap();
+        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        input.send(Input::Mute(true)).unwrap();
+        let now = Instant::now();
+        input.send(Input::Reset(2)).unwrap();
+        loop {
+            let evt = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            if matches!(evt, Event::Started(2, _)) {
+                break;
+            }
+            assert!(now.elapsed() < Duration::from_secs(1));
+        }
+        let latency = now.elapsed();
+        assert!(latency < Duration::from_secs(1));
+        println!("Reset acknowledged with blocked request in {latency:?}");
+        input.send(audio(MIC)).unwrap();
+        input.send(audio(SYSTEM)).unwrap();
+        input
+            .send(Input::Rename("Remote".into(), "Kate".into()))
+            .unwrap();
+        input.send(Input::Stop).unwrap();
+        worker.join().unwrap();
+        release.send(()).unwrap();
+        let mut files = HashMap::new();
+        while files.len() < 2 {
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Event::Done(id, r) => {
+                    files.insert(id, fs::read_to_string(r.unwrap()).unwrap());
+                }
+                Event::Warning(_, msg) => panic!("{msg}"),
+                _ => {}
+            }
+        }
+        service.join().unwrap();
+        assert!(files[&1].contains("Me: before reset"));
+        assert!(!files[&1].contains("after reset"));
+        assert!(files[&2].contains("Kate: after reset"));
+        assert!(!files[&2].contains("Me:"));
+    }
+}
+
+#[cfg(test)]
+#[path = "echo_tests.rs"]
+mod echo_tests;

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Meeting Transcriptions</string>
+  <key>CFBundleDisplayName</key><string>Meeting Transcriptions</string>
+  <key>CFBundleExecutable</key><string>MeetingTranscriptions</string>
+  <key>CFBundleIdentifier</key><string>io.github.karlisbalcers.meetingtranscriptions</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>icon.icns</string>
+  <key>CFBundleShortVersionString</key><string>3.0.0</string>
+  <key>CFBundleVersion</key><string>3.0.0</string>
+  <key>LSMinimumSystemVersion</key><string>14.6</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Record your microphone to transcribe your side of a meeting.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>Record system sound to transcribe the other side of a meeting.</string>
+</dict>
+</plist>
