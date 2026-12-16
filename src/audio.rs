@@ -171,6 +171,7 @@ pub struct Clip {
 }
 
 pub const FRAME: usize = RATE / 50;
+const MIN_VOICE: usize = FRAME * 3;
 
 // Integration over each 16 kHz sample interval. Carry fractional samples across
 // device callbacks so 44.1 kHz and 48 kHz sources keep their own clocks.
@@ -184,8 +185,9 @@ pub struct Gate {
     start: f64,
     voiced: usize,
     quiet: usize,
+    resuming: usize,
     pub peak: f32,
-    pub last: Option<Instant>,
+    last: Option<Instant>,
 }
 
 impl Gate {
@@ -198,6 +200,9 @@ impl Gate {
         mut process: impl FnMut(&mut [f32; FRAME]),
         mut emit: impl FnMut(&mut Self),
     ) {
+        if data.is_empty() {
+            return;
+        }
         self.last = Some(Instant::now());
         for (i, &sample) in data.iter().enumerate() {
             let mut left = RATE as u32;
@@ -249,8 +254,14 @@ impl Gate {
                 self.start = (time - (self.lead.len() + FRAME) as f64 / RATE as f64).max(0.);
                 self.speech.extend(self.lead.drain(..));
             }
-            self.voiced += FRAME;
-            self.quiet = 0;
+            // Once a pause is established, a click spanning one or two
+            // frames shouldn't restart the timer. Keep the samples while
+            // confirming speech, even if it starts right at the deadline.
+            self.resuming += FRAME;
+            if self.quiet < MIN_VOICE || self.resuming >= MIN_VOICE {
+                self.voiced += std::mem::take(&mut self.resuming);
+                self.quiet = 0;
+            }
         } else if self.speech.is_empty() {
             self.lead.extend(self.frame.drain(..));
             while self.lead.len() > RATE / 5 {
@@ -258,7 +269,7 @@ impl Gate {
             }
             return false;
         } else {
-            self.quiet += FRAME;
+            self.quiet += FRAME + std::mem::take(&mut self.resuming);
         }
         self.speech.append(&mut self.frame);
         self.quiet >= (s.silence_duration * RATE as f32) as usize
@@ -266,21 +277,29 @@ impl Gate {
     }
 
     pub fn idle(&self, s: &Settings) -> bool {
+        // A loopback device can stop mid-pause. Count the quiet samples
+        // once, then use wall time only for the missing callbacks.
         !self.speech.is_empty()
-            && self
-                .last
-                .is_some_and(|t| t.elapsed() >= Duration::from_secs_f32(s.silence_duration))
+            && self.last.is_some_and(|t| {
+                let gap = t.elapsed();
+                gap >= Duration::from_millis(80)
+                    && gap.as_secs_f32() + self.quiet as f32 / RATE as f32 >= s.silence_duration
+            })
     }
 
     pub fn flush(&mut self, source: usize, speaker: &str) -> Option<Clip> {
         let mut samples = std::mem::take(&mut self.speech);
-        let voiced = std::mem::take(&mut self.voiced);
+        let resuming = std::mem::take(&mut self.resuming);
+        let voiced = std::mem::take(&mut self.voiced) + resuming;
         let quiet = std::mem::take(&mut self.quiet);
         self.lead.clear();
-        if voiced < FRAME * 3 {
+        if voiced < MIN_VOICE {
             return None;
         }
-        samples.truncate(samples.len().saturating_sub(quiet.saturating_sub(RATE / 5)));
+        // Stop or the hard limit can land during a new syllable.
+        if resuming == 0 {
+            samples.truncate(samples.len().saturating_sub(quiet.saturating_sub(RATE / 5)));
+        }
         if samples.len() < RATE {
             samples.resize(RATE, 0.);
         }
@@ -297,6 +316,56 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn feed(gate: &mut Gate, s: &Settings, level: f32, frames: usize) -> Vec<Clip> {
+        let mut clips = Vec::new();
+        gate.push(
+            &vec![level; FRAME * frames],
+            RATE as u32,
+            0.,
+            s,
+            |_| {},
+            |g| clips.extend(g.flush(SYSTEM, "Remote")),
+        );
+        clips
+    }
+
+    #[test]
+    fn brief_clicks_do_not_postpone_a_pause_but_resumed_speech_does() {
+        let s = Settings {
+            silence_duration: 1.,
+            ..Default::default()
+        };
+        let mut gate = Gate::default();
+        // A word starts just before the first one-second pause would expire.
+        for (level, frames) in [(0.1, 25), (0., 49), (0.1, 25), (0., 24), (0.2, 2), (0., 23)] {
+            assert!(feed(&mut gate, &s, level, frames).is_empty());
+        }
+        let clips = feed(&mut gate, &s, 0., 1);
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].duration, 1.);
+        assert_eq!(clips[0].samples.len(), FRAME * (25 + 49 + 25 + 10));
+        assert!(feed(&mut gate, &s, 0., 100).is_empty());
+    }
+
+    #[test]
+    fn playback_going_idle_counts_the_quiet_audio_already_received() {
+        let s = Settings {
+            silence_duration: 2.,
+            ..Default::default()
+        };
+        let mut gate = Gate::default();
+        assert!(feed(&mut gate, &s, 0.1, 25).is_empty());
+        assert!(feed(&mut gate, &s, 0., 75).is_empty());
+        // WASAPI can stop delivering buffers when playback ends.
+        gate.last = Some(Instant::now() - Duration::from_millis(300));
+        assert!(!gate.idle(&s));
+        gate.last = Some(Instant::now() - Duration::from_millis(510));
+        assert!(gate.idle(&s));
+        assert_eq!(gate.flush(SYSTEM, "Remote").unwrap().duration, 0.5);
+        assert!(!gate.idle(&s));
+    }
+
     #[test]
     fn resamples_split_callbacks_and_flushes_on_silence() {
         for rate in [8000, 16000, 44100, 48000] {

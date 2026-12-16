@@ -20,6 +20,7 @@ use std::{
 pub enum Event {
     Started(u64, PathBuf),
     Levels(u64, [f32; 2], String),
+    Transcribing(u64, bool),
     Line(u64, Line),
     Rename(u64, String, String),
     Answer(u64, usize, Option<Result<String>>),
@@ -385,11 +386,10 @@ impl Engine {
                 }
                 Work::Text(line) => line,
                 Work::Audio(clip) => {
-                    let result = self
-                        .speech
-                        .as_ref()
-                        .context("No speech engine")?
-                        .recognize(&clip.samples, s);
+                    let speech = self.speech.as_ref().context("No speech engine")?;
+                    let _ = self.events.send(Event::Transcribing(id, true));
+                    let result = speech.recognize(&clip.samples, s);
+                    let _ = self.events.send(Event::Transcribing(id, false));
                     let text = match result {
                         Err(e) => {
                             partial = true;
@@ -536,7 +536,7 @@ mod tests {
                 let len = head
                     .lines()
                     .find_map(|s| s.strip_prefix("content-length: "))
-                    .unwrap()
+                    .unwrap_or("0")
                     .parse::<usize>()
                     .unwrap();
                 if buf.len() >= end + 4 + len {
@@ -544,6 +544,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn local_model_lists_and_chat_use_the_selected_protocol() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let service = thread::spawn(move || {
+            for (endpoint, response) in [
+                ("GET /api/tags ", r#"{"models":[{"name":"local:3b"}]}"#),
+                (
+                    "GET /v1/models ",
+                    r#"{"data":[{"id":"small"},{"id":"large"},{"id":"small"}]}"#,
+                ),
+                (
+                    "POST /api/chat ",
+                    r#"{"message":{"content":"{\"mood\":\"calm\"}"}}"#,
+                ),
+                (
+                    "POST /v1/chat/completions ",
+                    r#"{"choices":[{"message":{"content":"Friday"}}]}"#,
+                ),
+            ] {
+                let (mut socket, _) = server.accept().unwrap();
+                let request = String::from_utf8(read_request(&mut socket)).unwrap();
+                assert!(request.starts_with(endpoint));
+                let body = request.split_once("\r\n\r\n").unwrap().1;
+                if endpoint.starts_with("GET") {
+                    assert!(body.is_empty());
+                } else {
+                    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+                    if endpoint == "POST /api/chat " {
+                        assert_eq!(body["model"], "local:3b");
+                        assert_eq!(body["format"], "json");
+                    } else {
+                        assert_eq!(body["model"], "large");
+                    }
+                }
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
+            }
+        });
+        let ollama = insights::models("ollama", &base, "").unwrap();
+        let llama = insights::models("llama-server", &format!("{base}/v1/"), "").unwrap();
+        assert_eq!(ollama, ["local:3b"]);
+        assert_eq!(llama, ["large", "small"]);
+        let s = Settings {
+            llm_enabled: true,
+            llm_base_url: base.clone(),
+            llm_model: ollama[0].clone(),
+            answer_enabled: true,
+            answer_api: "llama-server".into(),
+            answer_base_url: base,
+            answer_model: llama[0].clone(),
+            ..Default::default()
+        };
+        let mut line = Line::default();
+        insights::checks(&s, &mut line, "Testing starts on Friday.").unwrap();
+        assert_eq!(line.mood, "calm");
+        assert_eq!(insights::answer(&s, "When?", true).unwrap(), "Friday");
+        service.join().unwrap();
     }
 
     #[test]
@@ -623,6 +682,38 @@ mod tests {
             "Check with Alex."
         );
         service.join().unwrap();
+    }
+
+    #[test]
+    fn a_pause_queues_each_source_without_split_or_stop() {
+        let s = Settings::default();
+        let (tx, work) = bounded(4);
+        let mut active = Active {
+            id: 1,
+            tx,
+            since: Instant::now(),
+            gates: Default::default(),
+            echo: Some(Echo::new()),
+            speakers: ["Me".into(), "Remote".into()],
+            title: String::new(),
+        };
+        // Independent 48 kHz devices, each providing 20 ms per callback.
+        // 38 quiet frames reach the 750 ms default. The mic also has AEC delay.
+        for src in [MIC, SYSTEM] {
+            let delay = if src == MIC { TAIL / audio::FRAME } else { 0 };
+            for i in 0..(25 + 38 + delay) {
+                assert!(work.is_empty());
+                let level = if i < 25 { 0.1 } else { 0. };
+                active.push(src, 48000, &[level; 960], &s).unwrap();
+            }
+            let Work::Audio(clip) = work.try_recv().unwrap() else {
+                panic!("expected speech at the pause")
+            };
+            assert_eq!(clip.source, src);
+            assert_eq!(clip.duration, 0.5);
+        }
+        active.split(&s).unwrap();
+        assert!(work.is_empty());
     }
 
     #[test]

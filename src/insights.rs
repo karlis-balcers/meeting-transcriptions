@@ -1,10 +1,12 @@
 //! Optional advice runs independently of capture and recognition.
 use crate::{
+    codex,
     settings::Settings,
     speech::{api_key, client},
     store::Line,
 };
 use anyhow::{Context, Result};
+use reqwest::{Method, blocking::RequestBuilder};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -14,6 +16,53 @@ fn applies(target: &str, me: bool) -> bool {
         "others" => !me,
         _ => true,
     }
+}
+
+fn request(
+    api: &str,
+    url: &str,
+    var: &str,
+    timeout: f64,
+    method: Method,
+    path: &str,
+) -> Result<RequestBuilder> {
+    let url = url.trim().trim_end_matches('/');
+    let key = api_key(url, var)?;
+    let version = if api == "llama-server" && !url.ends_with("/v1") {
+        "/v1"
+    } else {
+        ""
+    };
+    let mut request = client(timeout)?.request(method, format!("{url}{version}/{path}"));
+    if let Some(key) = key {
+        request = request.bearer_auth(key);
+    }
+    Ok(request)
+}
+
+/// Requested explicitly from Settings. No prompt or meeting data is needed.
+pub fn models(api: &str, url: &str, var: &str) -> Result<Vec<String>> {
+    let (path, list, name) = match api {
+        "ollama" => ("api/tags", "models", "name"),
+        "llama-server" | "openai" => ("models", "data", "id"),
+        _ => anyhow::bail!("This server does not support listing models."),
+    };
+    let data: Value = request(api, url, var, 5., Method::GET, path)?
+        .send()?
+        .error_for_status()?
+        .json()?;
+    let mut names: Vec<_> = data[list]
+        .as_array()
+        .context("Missing model list. Check the server type and URL.")?
+        .iter()
+        .filter_map(|m| m[name].as_str())
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    names.sort();
+    names.dedup();
+    anyhow::ensure!(!names.is_empty(), "The server listed no models.");
+    Ok(names)
 }
 
 fn post(
@@ -40,14 +89,18 @@ fn post(
             s.llm_timeout_seconds,
         )
     };
-    let url = url.trim_end_matches('/');
-    let key = api_key(url, var)?;
     let (path, body) = if let Some(q) = questions {
         ("v1/systemone", json!({"state":context,"questions":q}))
     } else {
-        let mut body = json!({"model":model,"stream":false,"messages":[{"role":"system","content":system},{"role":"user","content":context}]});
+        let mut body = json!({"stream":false,"messages":[{"role":"system","content":system},{"role":"user","content":context}]});
+        // A single-model llama-server can use its loaded model directly.
+        if api != "llama-server" || !model.trim().is_empty() {
+            body["model"] = json!(model.trim());
+        }
         if api == "ollama" && !answer {
             body["format"] = json!("json");
+        } else if api == "llama-server" && !answer {
+            body["response_format"] = json!({"type": "json_object"});
         }
         (
             if api == "ollama" {
@@ -58,11 +111,11 @@ fn post(
             body,
         )
     };
-    let mut request = client(timeout)?.post(format!("{url}/{path}")).json(&body);
-    if let Some(key) = key {
-        request = request.bearer_auth(key);
-    }
-    Ok(request.send()?.error_for_status()?.json()?)
+    Ok(request(api, url, var, timeout, Method::POST, path)?
+        .json(&body)
+        .send()?
+        .error_for_status()?
+        .json()?)
 }
 
 fn content(data: &Value) -> Result<&str> {
@@ -70,6 +123,29 @@ fn content(data: &Value) -> Result<&str> {
         .as_str()
         .or_else(|| data["choices"][0]["message"]["content"].as_str())
         .context("Missing chat response")
+}
+
+fn chat(s: &Settings, answer: bool, prompt: &str, context: &str) -> Result<String> {
+    let (api, model, effort, timeout) = if answer {
+        (
+            &s.answer_api,
+            &s.answer_model,
+            &s.answer_reasoning_effort,
+            s.answer_timeout_seconds,
+        )
+    } else {
+        (
+            &s.llm_api,
+            &s.llm_model,
+            &s.llm_reasoning_effort,
+            s.llm_timeout_seconds,
+        )
+    };
+    if api == codex::PROVIDER {
+        return codex::complete(model, effort, prompt, context, timeout);
+    }
+    let data = post(s, answer, prompt, context, None)?;
+    Ok(content(&data)?.trim().to_owned())
 }
 
 pub fn checks(s: &Settings, line: &mut Line, context: &str) -> Result<()> {
@@ -130,8 +206,7 @@ pub fn checks(s: &Settings, line: &mut Line, context: &str) -> Result<()> {
             "Evaluate the latest line. Return only a JSON object keyed by the requested IDs. Use one string for choice and true or false for noul. Questions: {}",
             json!(questions)
         );
-        let data = post(s, false, &prompt, &ctx, None)?;
-        serde_json::from_str(content(&data)?)?
+        serde_json::from_str(&chat(s, false, &prompt, &ctx)?)?
     };
     if questions.contains_key("mood") {
         line.mood = answers["mood"].as_str().unwrap_or_default().into();
@@ -162,16 +237,9 @@ pub fn answer(s: &Settings, context: &str, manual: bool) -> Result<String> {
     } else {
         &s.answer_prompt
     };
-    let data = post(
-        s,
-        true,
-        prompt,
-        &format!("{}\n{context}", s.answer_context),
-        None,
-    )?;
-    let text = content(&data)?.trim();
-    anyhow::ensure!(!text.is_empty(), "Empty response from the answer server");
-    Ok(text.into())
+    let text = chat(s, true, prompt, &format!("{}\n{context}", s.answer_context))?;
+    anyhow::ensure!(!text.is_empty(), "Empty response from the answer provider");
+    Ok(text)
 }
 
 #[cfg(test)]
