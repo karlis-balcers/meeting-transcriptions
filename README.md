@@ -2,13 +2,48 @@
 
 A Rust desktop app for live meeting transcripts. Record your microphone, the sound playing through your speakers or headphones, or both. The default engine runs multilingual Whisper Base on your computer.
 
+## Install a prebuilt app
+
+Download your ZIP and [SHA256SUMS](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest/download/SHA256SUMS) from the **same [latest release](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest)**. Choose a release marked **v3.0.0 or later**. The ZIP includes the speech model and runs offline. The **Source code** archives are for developers.
+
+| Platform | Download | After verification |
+| --- | --- | --- |
+| Windows 10/11 x64 | [Windows ZIP](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest/download/MeetingTranscriptions-windows-x64.zip) | Right-click the ZIP, choose **Extract All**, then open `MeetingTranscriptions.exe`. Keep `ggml-base.bin` beside it. |
+| macOS 14.6+ on Apple Silicon | [Mac ZIP](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest/download/MeetingTranscriptions-macos-arm64.zip) | Unzip and drag `MeetingTranscriptions.app` to **Applications**, then open it. |
+
+### Verify the download
+
+Save both files in the same folder and keep their original names. Open PowerShell or Terminal in that folder. If verification fails or the checksum is missing, stop and download both files again from the same release.
+
+**Windows PowerShell** prints `Checksum OK` when the ZIP matches.
+
+```powershell
+$file = 'MeetingTranscriptions-windows-x64.zip'
+$entry = @(Get-Content .\SHA256SUMS | Where-Object { $_.EndsWith("  $file") })
+if ($entry.Count -eq 1 -and $entry[0] -eq "$((Get-FileHash $file -Algorithm SHA256 -ErrorAction Stop).Hash)  $file") {
+    'Checksum OK'
+} else {
+    throw 'Missing or incorrect SHA-256 checksum'
+}
+```
+
+**macOS Terminal** prints the filename followed by `OK` when the ZIP matches.
+
+```sh
+awk '$2 == "MeetingTranscriptions-macos-arm64.zip"' SHA256SUMS | shasum -a 256 -c -
+```
+
+### First launch and updates
+
+The checksum detects damaged or mismatched downloads. It cannot verify the publisher's identity. Windows builds are unsigned. The Mac app has an ad hoc signature and hasn't been notarized. If macOS can't verify the developer, [Apple's first-launch guide](https://support.apple.com/en-us/102445) explains the **Open Anyway** option in **System Settings → Privacy & Security**. Use it only if you trust the release and the checksum matches. Stop if your system reports damage or malware.
+
+To update, quit the old app and replace the entire extracted folder or app bundle. Settings and saved meetings are stored separately.
+
 ## Start a meeting
 
-1. Download the matching **3.x** ZIP from [Releases](https://github.com/karlis-balcers/meeting-transcriptions/releases) or use a local build in `dist/`. Older 2.x downloads use the previous engine.
-2. On **macOS 14.6+** (Apple Silicon), unzip and drag `MeetingTranscriptions.app` to Applications. On **Windows 10/11 x64**, extract the entire folder and open `MeetingTranscriptions.exe`. Keep `ggml-base.bin` beside the Windows executable.
-3. Leave both sources on for a call, or click **Microphone + system audio** to change them. Choose **Start recording** and grant the requested permissions. Pause briefly to see text appear. With both sources on, **Auto echo cancellation** is enabled by default.
+Leave both sources on for a call, or click **Microphone + system audio** to change them. Choose **Start recording** and grant the requested permissions. Pause briefly to see text appear. With both sources on, **Auto echo cancellation** is enabled by default.
 
-The ZIP includes the model. There is no Python, Godot, PyTorch, BlackHole, API key or development tool to install. Builds are unsigned on Windows and ad-hoc signed on macOS, so the OS may ask you to confirm the app. **Try a demo without audio** uses scripted text in a temporary folder and leaves your real profiles alone.
+**Try a demo without audio** uses scripted text in a temporary folder and leaves your real profiles alone.
 
 ![Compact transcript in demo mode with four turns and two detected questions](docs/screenshot.png)
 
@@ -27,15 +62,39 @@ The app opens at 460 × 440 and resizes down to 340 × 210. Minimize it normally
 | **Stop** | Ends capture. **Statistics** replaces **Details**. Review talk time, pace and questions. Select a speaker for turns, topics and interruptions. |
 | **… → Open folder** | Opens your transcript folder, normally Documents → Meeting Transcriptions. |
 
-The default speech limit is 12 seconds per segment. Silence, Split and a Teams speaker change can end one earlier. On Windows the app looks for the active speaker in Teams compact view. Other calls use **Remote**. Speaker attribution and statistics are estimates.
+The app checks each source every 20 ms. By default, a **0.75-second pause** sends the speech so far for transcription. A brief click during a pause is ignored. If Windows stops delivering playback audio, the app counts any quiet audio already received toward the pause. **Transcribing…** appears while the speech engine works. Continuous speech is split at 12 seconds by default. **Split now** and a Teams speaker change can also end a segment early.
+
+On Windows the app looks for the active speaker in Teams compact view. Other calls use **Remote**. Speaker attribution and statistics are estimates.
 
 Each meeting writes a Markdown transcript, a separate `-stats.json` file and updates `speaker-profiles.json`. Meetings started in the same second have distinct filenames. Raw audio stays in memory. Start a **New recording** while an earlier meeting finishes saving if needed.
 
 ### Questions and live answers
 
 - **By default**, the app finds spoken questions using punctuation and common English question openings. It shows a nearby reply or an earlier keyword match. Typed questions search the transcript for matching statements. These are quotes that may help answer a question.
-- **For generated replies**, enable **Settings → AI answers to questions** before recording. Configure a running Ollama or OpenAI-compatible chat server. Choose **Auto-answer** for others, yourself, everyone or **Typed only**. Automatic drafts appear below the question in the transcript and in **Questions**. Typed questions work during and after a meeting.
+- **For generated replies**, enable **Settings → AI answers to questions** before recording. Choose an AI provider and set **Auto-answer** for others, yourself, everyone or **Typed only**. Automatic drafts appear below the question in the transcript and in **Questions**. Typed questions work during and after a meeting.
 - **Privacy** — The answer service receives the question, recent transcript lines, configured context and, for typed questions, a matching earlier excerpt if available. Typed questions and drafts stay out of the saved and copied transcript, statistics and profiles. They clear on reset, a new meeting or exit. The demo uses local matches only. Suggestions can be wrong or unavailable if the server is busy.
+
+### Using Codex CLI
+
+1. If needed, [install Codex CLI](https://developers.openai.com/codex/cli/) and run `codex login` in a terminal.
+2. Under **Settings → Optional insights**, enable **AI answers to questions** or **Live checks**. Choose **Codex CLI**. The app detects the executable on your PATH and in common desktop install locations. Use **Check again** after installing.
+3. Pick **Model**, choose a **Reasoning** level offered by that model and save. You can also leave both at their defaults. Each feature remembers its own choices. Try **low** for faster replies when available.
+
+The app runs [Codex in headless mode](https://developers.openai.com/codex/noninteractive/) with your existing sign-in. You don't need a server URL or a key in the app. Each request runs in a temporary directory with a read-only sandbox and ephemeral session. The app sends meeting text through standard input and uses the final reply.
+
+**Privacy and usage** — The CLI runs on this computer and sends the selected text and context to OpenAI. Audio stays with your selected transcription engine. Live checks can make a request for every transcript segment. To send text only when you ask, leave **Live checks** off and choose **Typed only** for answers.
+
+### Using a local chat server
+
+Start the server separately. In **Settings → Optional insights**, enable **Live checks** or **AI answers to questions**. Each has its own server and model. Audio transcription still uses the engine chosen under **Transcription**.
+
+| Server | Default URL | Model |
+| --- | --- | --- |
+| Ollama | `http://127.0.0.1:11434` | Click **List models** and choose an installed chat model, or type its name. |
+| llama-server (llama.cpp) | `http://127.0.0.1:8080` | Leave **Model** blank for a single loaded model. In router mode, choose a model or type its ID. URLs ending in `/v1` also work. |
+| OpenAI compatible | Enter the API base URL including `/v1` | Choose a listed model or type its ID. |
+
+Leave **Key variable** blank for a local server without authentication. **List models** contacts only the selected server and sends no meeting text. You can enter a model manually if the server doesn't provide a list. **Live checks** also supports Laya.
 
 ### Using speakers without duplicate transcripts
 
@@ -47,7 +106,8 @@ The filter uses [Sonora’s Rust implementation of WebRTC AEC3](https://docs.rs/
 
 - **macOS** uses a Core Audio tap. In System Settings → Privacy & Security, check Microphone and Screen & System Audio Recording. If the playback device also presents a mic on the same Core Audio device, choose a separate playback endpoint. The app rejects ambiguous devices to avoid recording the mic twice.
 - **Windows** uses WASAPI loopback. Enable microphone access for desktop apps and select the playback device your call actually uses.
-- If a device disappears, stop, open **… → Audio sources → Refresh** and choose **System default** or another device. For a quick mic test, turn off **System audio**. Watch the meters in **Details**. If the meter moves but speech is missed, lower the threshold under **Settings → Speech detection & filtering**.
+- If a device disappears, stop, open **… → Audio sources → Refresh** and choose **System default** or another device. For a quick mic test, turn off **System audio**.
+- If text appears only after long stretches of speech, watch the meters in **Details**. If room noise keeps the meter above the white marker during pauses, raise **Noise threshold** under **Settings → Speech detection & filtering**. Lower it if quiet speech is missed. Set **Pause** to 1 or 2 seconds if you prefer longer pauses between turns. If **Transcribing…** takes a long time, try setting **Language** to a known language such as `en` or `lv` to skip automatic detection.
 - A source build without a bundled model offers **Download speech model**. This retrieves one pinned [multilingual Whisper Base model](https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin) of about 148 MB. The app verifies SHA-256 before using it. Subsequent launches work offline.
 
 ## Settings and migration
@@ -61,7 +121,7 @@ The app reads the previous `settings.json` when `settings-rust.json` is absent. 
 
 - Local Whisper replaces the managed Parakeet/PyTorch runtime. The app uses [whisper-rs](https://docs.rs/whisper-rs/) with statically linked whisper.cpp on CPU. Existing Parakeet environments, older profile pictures and pasted keys are left in place. Set pictures again under **… → Speaker profiles**. Old Python `.env` files are no longer imported.
 - Choose **OpenAI compatible** only if you intend to send audio to the configured endpoint. Enter the base URL including `/v1`, model and the name of a key environment variable. An empty URL selects OpenAI and requires a key. Custom hosts use a dedicated variable, or an empty variable for an unauthenticated local server. The app never copies a pasted API key.
-- **Live checks** can use a running Ollama, Laya or OpenAI-compatible server for mood, possible factual issues and custom yes/no questions. **AI answers to questions** uses Ollama or an OpenAI-compatible chat server. Both features send transcript text and context to the selected server. They are off by default on fresh installs. Start optional servers separately. The app no longer manages their installation. Treat model suggestions as unverified.
+- **Live checks** can estimate mood, flag possible factual issues and answer custom yes/no questions. Both live checks and AI answers send transcript text and context to the selected provider. They are off by default on fresh installs. Treat model suggestions as unverified.
 
 ## Build from source
 
@@ -86,4 +146,10 @@ After building the macOS package, run `cargo test --release --locked speech_over
 
 Run `./packaging/macos.sh` or `.\packaging\windows.ps1` on the target OS. Both build a release, verify the model, exercise local inference and create a ZIP in `dist/`. The optional `install.sh` and `install.ps1` scripts use a local ZIP if present, otherwise the latest checksummed release. They preserve the previous installation and refuse to interrupt a running meeting.
 
-The Tests workflow runs on both OSes. The Release workflow builds both packages. Manual runs produce artifacts. Pushing a version tag publishes the packages and checksums. Before release, test real microphone and playback permissions on each OS, then mute, split, reset during speech, stop, and check both saved transcripts. Verify Teams compact-view naming on Windows.
+### Automatic releases
+
+Every push to `main`, including a merged pull request, runs checks and builds both packages on GitHub Actions. After both platforms pass tests and offline inference, the [Release workflow](.github/workflows/release.yml) publishes the two ZIPs, `SHA256SUMS` and generated release notes for that commit. Packaging pull requests and manual runs produce preview artifacts only.
+
+The first Rust release starts at `v3.0.0`. The next release increments the highest stable tag's patch number, for example `v3.0.1`. To start a new minor or major series, raise the package version in `Cargo.toml` and update `Cargo.lock` together. The workflow stamps the version into its build copies of the Rust package and macOS bundle. Check the version at the bottom of **Settings**. Pushing an explicit stable `vMAJOR.MINOR.PATCH` tag also runs the release workflow.
+
+For hardware testing, check real microphone and playback permissions on each OS, then mute, split, reset during speech, stop, and check both saved transcripts. Verify Teams compact-view naming on Windows.

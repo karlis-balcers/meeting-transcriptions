@@ -1,22 +1,28 @@
 use crate::{
+    codex, insights,
     settings::{Check, Settings},
     ui::{ACCENT, MUTED},
 };
+use crossbeam_channel::{Receiver, bounded};
 use eframe::egui::{self, RichText, Ui};
+use std::path::PathBuf;
 
-fn field(ui: &mut Ui, label: &str, value: &mut String) {
+fn field(ui: &mut Ui, label: &str, value: &mut String) -> bool {
     if ui.available_width() < 380. {
         ui.label(label);
-        ui.add(egui::TextEdit::singleline(value).desired_width(ui.available_width()));
-        return;
+        return ui
+            .add(egui::TextEdit::singleline(value).desired_width(ui.available_width()))
+            .changed();
     }
     ui.horizontal(|ui| {
         ui.add_sized(
             [142., 24.],
             egui::Label::new(label).halign(egui::Align::LEFT),
         );
-        ui.add(egui::TextEdit::singleline(value).desired_width(ui.available_width()));
-    });
+        ui.add(egui::TextEdit::singleline(value).desired_width(ui.available_width()))
+            .changed()
+    })
+    .inner
 }
 
 fn scope(ui: &mut Ui, id: &str, target: &mut String) {
@@ -36,13 +42,181 @@ fn scope(ui: &mut Ui, id: &str, target: &mut String) {
         });
 }
 
-fn server(ui: &mut Ui, s: &mut Settings, answer: bool) {
-    let (api, url, model, key) = if answer {
+#[derive(Default)]
+enum Lookup<T> {
+    #[default]
+    Idle,
+    Loading(Receiver<anyhow::Result<T>>),
+    Loaded(anyhow::Result<T>),
+}
+
+impl<T: Send + 'static> Lookup<T> {
+    fn start(&mut self, ui: &Ui, job: impl FnOnce() -> anyhow::Result<T> + Send + 'static) {
+        let (tx, rx) = bounded(1);
+        *self = Self::Loading(rx);
+        let ctx = ui.ctx().clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(job());
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll(&mut self) {
+        if let Self::Loading(rx) = self
+            && let Ok(result) = rx.try_recv()
+        {
+            *self = Self::Loaded(result);
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Providers {
+    servers: [Lookup<Vec<String>>; 2],
+    cli: Lookup<PathBuf>,
+    catalog: Lookup<Vec<codex::Model>>,
+}
+
+impl Providers {
+    fn detect(&mut self, ui: &mut Ui) {
+        if matches!(self.cli, Lookup::Idle) {
+            self.cli.start(ui, codex::find);
+        }
+        self.cli.poll();
+        if let Lookup::Loaded(Err(e)) = &self.cli {
+            ui.colored_label(MUTED, e.to_string());
+            if ui.button("Check again").clicked() {
+                self.cli = Lookup::Idle;
+                self.catalog = Lookup::Idle;
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
+    fn codex(&mut self, ui: &mut Ui, model: &mut String, effort: &mut String) {
+        ui.colored_label(MUTED, "Uses your Codex sign-in. Meeting text goes to OpenAI. Each request counts toward your usage.");
+        let Lookup::Loaded(Ok(path)) = &self.cli else {
+            return;
+        };
+        if matches!(self.catalog, Lookup::Idle) {
+            let path = path.clone();
+            self.catalog.start(ui, move || codex::models(&path));
+        }
+        self.catalog.poll();
+        let models = match &self.catalog {
+            Lookup::Loaded(Ok(models)) => models,
+            Lookup::Loaded(Err(e)) => {
+                ui.colored_label(egui::Color32::LIGHT_YELLOW, e.to_string());
+                if ui.button("Retry").clicked() {
+                    self.catalog = Lookup::Idle;
+                    ui.ctx().request_repaint();
+                }
+                return;
+            }
+            _ => {
+                ui.label("Loading Codex models…");
+                return;
+            }
+        };
+        let choices = models.iter().map(|m| (m.slug.as_str(), m.label()));
+        if choice(ui, "Model", model, "Codex default", choices) {
+            effort.clear();
+        }
+        let selected = models.iter().find(|m| m.slug == *model);
+        let levels = selected.map_or(&[][..], |m| m.supported_reasoning_levels.as_slice());
+        let default = selected
+            .and_then(|m| m.default_reasoning_level.as_deref())
+            .map_or_else(|| "Default".to_owned(), |d| format!("Default ({d})"));
+        ui.add_enabled_ui(!levels.is_empty() || !effort.is_empty(), |ui| {
+            let choices = levels
+                .iter()
+                .map(|l| (l.effort.as_str(), l.effort.as_str()));
+            choice(ui, "Reasoning", effort, &default, choices);
+        });
+    }
+}
+
+fn choice<'a>(
+    ui: &mut Ui,
+    label: &str,
+    selected: &mut String,
+    default: &str,
+    options: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+) -> bool {
+    let title = if selected.is_empty() {
+        default
+    } else {
+        options
+            .clone()
+            .find(|(id, _)| id == selected)
+            .map_or(selected.as_str(), |(_, name)| name)
+    }
+    .to_owned();
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [85., 24.],
+            egui::Label::new(label).halign(egui::Align::LEFT),
+        );
+        egui::ComboBox::from_id_salt(label)
+            .width(ui.available_width())
+            .truncate()
+            .selected_text(title)
+            .show_ui(ui, |ui| {
+                changed |= ui
+                    .selectable_value(selected, String::new(), default)
+                    .changed();
+                for (id, name) in options {
+                    changed |= ui.selectable_value(selected, id.to_owned(), name).changed();
+                }
+            });
+    });
+    changed
+}
+
+impl Lookup<Vec<String>> {
+    fn show(&mut self, ui: &mut Ui, api: &str, url: &str, key: &str, model: &mut String) {
+        self.poll();
+        ui.horizontal(|ui| {
+            if matches!(self, Self::Loading(_)) {
+                ui.spinner();
+                ui.label("Listing models…");
+                return;
+            }
+            if ui.button("List models").clicked() {
+                let (api, url, key) = (api.to_owned(), url.to_owned(), key.to_owned());
+                self.start(ui, move || insights::models(&api, &url, &key));
+            }
+            if let Self::Loaded(Ok(names)) = self {
+                egui::ComboBox::from_id_salt("models")
+                    .width(ui.available_width())
+                    .truncate()
+                    .selected_text("Choose a model…")
+                    .show_ui(ui, |ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                        for name in names.iter() {
+                            ui.selectable_value(model, name.clone(), name);
+                        }
+                    });
+            }
+        });
+        if let Self::Loaded(Err(e)) = self {
+            ui.colored_label(
+                egui::Color32::LIGHT_YELLOW,
+                format!("Could not list models. {e}"),
+            );
+        }
+    }
+}
+
+fn provider(ui: &mut Ui, s: &mut Settings, answer: bool, providers: &mut Providers) {
+    let (api, url, model, key, effort) = if answer {
         (
             &mut s.answer_api,
             &mut s.answer_base_url,
             &mut s.answer_model,
             &mut s.answer_api_key_env,
+            &mut s.answer_reasoning_effort,
         )
     } else {
         (
@@ -50,31 +224,66 @@ fn server(ui: &mut Ui, s: &mut Settings, answer: bool) {
             &mut s.llm_base_url,
             &mut s.llm_model,
             &mut s.llm_api_key_env,
+            &mut s.llm_reasoning_effort,
         )
     };
+    let picker = &mut providers.servers[usize::from(answer)];
     ui.horizontal_wrapped(|ui| {
         for (value, label, base) in [
             ("ollama", "Ollama", "http://127.0.0.1:11434"),
+            ("llama-server", "llama-server", "http://127.0.0.1:8080"),
+            (codex::PROVIDER, "Codex CLI", ""),
             ("openai", "OpenAI compatible", "http://127.0.0.1:8080/v1"),
             ("laya", "Laya", "http://127.0.0.1:8765"),
         ] {
             if answer && value == "laya" {
                 continue;
             }
-            if ui.selectable_value(api, value.into(), label).changed() {
+            let available =
+                value != codex::PROVIDER || matches!(providers.cli, Lookup::Loaded(Ok(_)));
+            if ui
+                .add_enabled(available, egui::Button::selectable(api == value, label))
+                .clicked()
+                && api != value
+            {
+                *api = value.into();
+                effort.clear();
                 *url = base.into();
                 key.clear();
+                model.clear();
+                *picker = Lookup::Idle;
             }
         }
     });
-    field(ui, "Server URL", url);
+    if api == codex::PROVIDER {
+        providers.codex(ui, model, effort);
+        return;
+    }
+    // Drop the receiver too, so a late reply cannot populate another server's list.
+    if field(ui, "Server URL", url) {
+        *picker = Lookup::Idle;
+    }
+    if field(ui, "Key variable", key) {
+        *picker = Lookup::Idle;
+    }
     if api != "laya" {
         field(ui, "Model", model);
+        picker.show(ui, api, url, key, model);
+        if api == "llama-server" {
+            ui.colored_label(
+                MUTED,
+                "Leave Model blank for a single loaded model. Choose one in router mode.",
+            );
+        } else if model.trim().is_empty() {
+            ui.colored_label(
+                egui::Color32::LIGHT_YELLOW,
+                "Choose a chat model or enter its name.",
+            );
+        }
     }
-    field(ui, "Key variable", key);
 }
 
-pub fn show(ui: &mut Ui, s: &mut Settings) {
+pub fn show(ui: &mut Ui, s: &mut Settings, providers: &mut Providers) {
     ui.spacing_mut().item_spacing.y = 9.;
     ui.spacing_mut().slider_width = (ui.available_width() - 230.).clamp(50., 110.);
     ui.label(RichText::new("Recording").strong().size(17.).color(ACCENT));
@@ -134,13 +343,15 @@ pub fn show(ui: &mut Ui, s: &mut Settings) {
         ui.add(egui::Slider::new(&mut s.transcribe_max_retries, 0..=3).text("Retries"));
     }
     ui.collapsing("Speech detection & filtering", |ui| {
+        ui.label("A pause starts transcription. The maximum limits uninterrupted speech.");
+        ui.add(egui::Slider::new(&mut s.silence_duration, 0.1..=5.).text("Pause (seconds)"));
         ui.add(egui::Slider::new(&mut s.record_seconds, 3..=28).text("Max segment (seconds)"));
-        ui.add(egui::Slider::new(&mut s.silence_duration, 0.1..=5.).text("Silence (seconds)"));
         ui.add(
             egui::Slider::new(&mut s.silence_threshold, 1.0..=32767.)
                 .logarithmic(true)
                 .text("Noise threshold (RMS)"),
         );
+        ui.colored_label(MUTED, "Raise the threshold if background noise keeps pauses from registering. Lower it if quiet speech is missed.");
         ui.add(egui::Slider::new(&mut s.filter_min_chars, 1..=10).text("Minimum letters"));
         ui.label("Extra filter rules separated by commas or semicolons");
         field(ui, "Exact text", &mut s.filter_exact);
@@ -155,11 +366,14 @@ pub fn show(ui: &mut Ui, s: &mut Settings) {
             .size(17.)
             .color(ACCENT),
     );
-    ui.label("Enabled features send transcript text and context to the configured servers. Start those services separately.");
+    ui.label("Enabled features send transcript text and context to the selected provider.");
+    if s.llm_enabled || s.answer_enabled {
+        providers.detect(ui);
+    }
     ui.checkbox(&mut s.llm_enabled, "Live checks");
     if s.llm_enabled {
         ui.push_id("checks", |ui| {
-            server(ui, s, false);
+            provider(ui, s, false, providers);
             field(ui, "Context", &mut s.llm_context);
             ui.checkbox(&mut s.mood_enabled, "Estimate speaker mood");
             ui.horizontal_wrapped(|ui| {
@@ -193,10 +407,10 @@ pub fn show(ui: &mut Ui, s: &mut Settings) {
         });
     }
     ui.checkbox(&mut s.answer_enabled, "AI answers to questions");
-    ui.label(RichText::new("Off uses local transcript matches. When enabled, typed questions and meeting context go to the answer server.").color(MUTED));
+    ui.label(RichText::new("Off uses local transcript matches. When enabled, typed questions and meeting context go to the answer provider.").color(MUTED));
     if s.answer_enabled {
         ui.push_id("answers", |ui| {
-            server(ui, s, true);
+            provider(ui, s, true, providers);
             field(ui, "Context", &mut s.answer_context);
             field(ui, "Instruction", &mut s.answer_prompt);
             ui.horizontal(|ui| {
@@ -204,5 +418,102 @@ pub fn show(ui: &mut Ui, s: &mut Settings) {
                 scope(ui, "answers", &mut s.answer_applies_to);
             });
         });
+    }
+    ui.separator();
+    ui.colored_label(
+        MUTED,
+        concat!("Meeting Transcriptions v", env!("CARGO_PKG_VERSION")),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, Event, Pos2, RawInput, Rect, vec2};
+
+    #[test]
+    fn codex_selection_in_a_narrow_window_only_changes_the_chosen_feature() {
+        let ctx = Context::default();
+        let models = serde_json::from_str(r#"[
+            {"slug":"small","display_name":"Small","visibility":"list","supported_in_api":true,
+             "default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"}]},
+            {"slug":"other","display_name":"Other","visibility":"list","supported_in_api":true,
+             "supported_reasoning_levels":[{"effort":"high"}]}
+        ]"#).unwrap();
+        let mut providers = Providers {
+            cli: Lookup::Loaded(Ok("codex".into())),
+            catalog: Lookup::Loaded(Ok(models)),
+            ..Default::default()
+        };
+        let mut s = Settings {
+            answer_api_key_env: "SERVER_KEY".into(),
+            ..Default::default()
+        };
+        let mut draw = |s: &mut Settings, events| {
+            let frame = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(340., 440.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| provider(ui, s, true, &mut providers));
+                },
+            );
+            frame
+                .shapes
+                .into_iter()
+                .filter_map(|shape| {
+                    if let egui::Shape::Text(t) = shape.shape {
+                        Some((
+                            t.galley.text().to_owned(),
+                            t.visual_bounding_rect().center(),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut click = |s: &mut Settings, label: &str| {
+            let labels = draw(s, vec![]);
+            let pos = labels
+                .iter()
+                .find(|(t, _)| t == label)
+                .unwrap_or_else(|| panic!("{label} missing from {labels:?}"))
+                .1;
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            draw(
+                s,
+                vec![Event::PointerMoved(pos), button(true), button(false)],
+            )
+        };
+        let labels = click(&mut s, "Codex CLI");
+        assert!(
+            !labels
+                .iter()
+                .any(|(t, _)| matches!(t.as_str(), "Server URL" | "Key variable"))
+        );
+        assert!(s.answer_base_url.is_empty() && s.answer_api_key_env.is_empty());
+        click(&mut s, "Codex default");
+        click(&mut s, "Small");
+        click(&mut s, "Default (low)");
+        click(&mut s, "medium");
+        let saved: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(saved.answer_api, "codex");
+        assert_eq!(saved.answer_model, "small");
+        assert_eq!(saved.answer_reasoning_effort, "medium");
+        assert_eq!(saved.llm_api, "ollama");
+        assert!(saved.llm_reasoning_effort.is_empty());
+        click(&mut s, "Small");
+        click(&mut s, "Other");
+        assert_eq!(s.answer_model, "other");
+        assert!(s.answer_reasoning_effort.is_empty());
     }
 }

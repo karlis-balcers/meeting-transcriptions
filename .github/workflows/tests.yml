@@ -1,7 +1,9 @@
 name: Tests
 on:
+  # Main calls these checks as a release prerequisite.
+  workflow_call:
   push:
-    branches: [main, master]
+    branches: [master]
   pull_request:
 
 permissions:
@@ -15,7 +17,9 @@ jobs:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -29,7 +33,7 @@ jobs:
           }
       - name: Check shell launchers
         if: runner.os == 'macOS'
-        run: for file in run.sh install.sh packaging/macos.sh; do bash -n "$file"; done
+        run: for file in run.sh install.sh packaging/*.sh; do bash -n "$file"; done
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked

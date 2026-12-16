@@ -1,12 +1,15 @@
 name: Release
+
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    tags: ["v*.*.*"]
   workflow_dispatch:
   pull_request:
     paths:
       - packaging/**
       - .github/workflows/release.yml
+      - .github/workflows/tests.yml
       - .cargo/**
       - Cargo.toml
       - Cargo.lock
@@ -16,8 +19,37 @@ on:
 permissions:
   contents: read
 
+# Serialize version selection through publication, including back-to-back merges.
+concurrency:
+  group: desktop-release-${{ github.event_name == 'push' && 'publish' || github.run_id }}
+  queue: max
+
 jobs:
+  checks:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/tests.yml
+
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test release versioning
+        run: python3 -m unittest discover -s packaging -p 'test_*.py'
+      - name: Select a stable version
+        id: version
+        run: |
+          tag=$(python3 packaging/version.py plan)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Release version: ${tag:-skipped superseded commit}" >> "$GITHUB_STEP_SUMMARY"
+
   build:
+    needs: version
+    if: needs.version.outputs.tag != ''
     strategy:
       fail-fast: false
       matrix:
@@ -27,13 +59,22 @@ jobs:
           - os: windows-latest
             name: windows-x64
     runs-on: ${{ matrix.os }}
+    env:
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Configure Windows libclang
+      - name: Stamp macOS version
+        if: runner.os == 'macOS'
+        run: python3 packaging/version.py stamp "$RELEASE_TAG"
+      - name: Stamp Windows version and configure libclang
         if: runner.os == 'Windows'
         shell: pwsh
-        run: "'LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin' >> $env:GITHUB_ENV"
+        run: |
+          'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> $env:GITHUB_ENV
+          python packaging/version.py stamp $env:RELEASE_TAG
       - run: cargo test --locked --release
       - name: Package macOS and run offline inference
         if: runner.os == 'macOS'
@@ -42,28 +83,54 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./packaging/windows.ps1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: MeetingTranscriptions-${{ matrix.name }}
           path: dist/MeetingTranscriptions-${{ matrix.name }}.zip
+          compression-level: 0
+          if-no-files-found: error
+
+  verify:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: MeetingTranscriptions-*
+          path: dist
+          merge-multiple: true
+      - name: Check both archives and generate SHA-256 checksums
+        working-directory: dist
+        run: |
+          files=(MeetingTranscriptions-macos-arm64.zip MeetingTranscriptions-windows-x64.zip)
+          for file in "${files[@]}"; do unzip -tq "$file"; done
+          sha256sum -- "${files[@]}" > SHA256SUMS
+          sha256sum --strict --check SHA256SUMS
+          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: MeetingTranscriptions-checksums
+          path: dist/SHA256SUMS
           if-no-files-found: error
 
   publish:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [checks, version, verify]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: MeetingTranscriptions-*
           path: dist
           merge-multiple: true
-      - name: Generate checksums
-        run: cd dist && sha256sum -- *.zip > SHA256SUMS
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/*.zip
-            dist/SHA256SUMS
-          generate_release_notes: true
+      - name: Publish both packages for the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+        run: bash packaging/publish.sh

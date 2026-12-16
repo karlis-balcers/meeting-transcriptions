@@ -352,7 +352,9 @@ impl App {
                     ui.add_space(((ui.available_height() - 90.) * 0.42).max(0.));
                     ui.vertical_centered(|ui| {
                         waveform(ui, 32., MUTED);
-                        ui.label(if self.commands.is_some() {
+                        ui.label(if v.transcribing {
+                            "Transcribing…"
+                        } else if self.commands.is_some() {
                             "Listening for speech…"
                         } else if self.saving.contains(&v.id) {
                             "Finishing transcription…"
@@ -398,6 +400,9 @@ impl App {
                     }
                     ui.add_space(6.);
                     v.heights.insert(line.id, ui.cursor().top() - top);
+                }
+                if v.transcribing && !v.lines.is_empty() {
+                    ui.colored_label(MUTED, "Transcribing…");
                 }
             });
         if let Some(name) = selected {
@@ -697,6 +702,7 @@ impl App {
     fn close_options(&mut self) {
         self.audio_open = false;
         self.draft = None;
+        self.providers = Default::default();
         self.profiles = None;
         self.delete.clear();
     }
@@ -741,7 +747,7 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if let Some(draft) = self.draft.as_mut() {
-                    preferences::show(ui, draft);
+                    preferences::show(ui, draft, &mut self.providers);
                 } else if self.audio_open {
                     self.audio_sources(ui);
                     ui.label(format!(
@@ -873,7 +879,12 @@ impl App {
                         });
                     });
                     if enabled {
-                        meter(ui, self.view.levels[i], if i == 0 { ACCENT } else { MINT });
+                        meter(
+                            ui,
+                            self.view.levels[i],
+                            self.settings.silence_threshold,
+                            if i == 0 { ACCENT } else { MINT },
+                        );
                     }
                     return;
                 }
@@ -900,6 +911,15 @@ impl App {
                     }
                 });
             });
+        }
+        if active && !demo {
+            ui.colored_label(
+                MUTED,
+                format!(
+                    "Pause below the marker for {} s to transcribe.",
+                    self.settings.silence_duration
+                ),
+            );
         }
         if !demo && self.settings.mic && self.settings.system {
             let help = "Use playback as a reference to remove speaker sound from the microphone. Turn off if your voice sounds clipped.";

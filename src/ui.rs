@@ -115,6 +115,7 @@ struct View {
     start: Option<Instant>,
     duration: u64,
     levels: [f32; 2],
+    transcribing: bool,
     path: Option<PathBuf>,
     lines: Vec<Line>,
     heights: HashMap<usize, f32>,
@@ -182,6 +183,7 @@ impl View {
 struct App {
     settings: Settings,
     draft: Option<Settings>,
+    providers: preferences::Providers,
     audio_open: bool,
     config_error: bool,
     devices: Devices,
@@ -227,6 +229,7 @@ impl App {
             error,
             devices: Devices::default(),
             draft: None,
+            providers: Default::default(),
             audio_open: false,
             scanning: false,
             local: None,
@@ -425,6 +428,7 @@ impl App {
                     view.levels = levels;
                     view.title = title;
                 }
+                Event::Transcribing(id, busy) if view.id == id => view.transcribing = busy,
                 Event::Line(id, line) if view.id == id => view.line(line),
                 Event::Rename(id, old, name) if view.id == id => {
                     for l in &mut view.lines {
@@ -671,15 +675,24 @@ fn waveform(ui: &mut Ui, size: f32, color: Color32) {
         );
     }
 }
-fn meter(ui: &mut Ui, level: f32, color: Color32) {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.), Sense::hover());
-    let ratio = ((level.max(1e-5).log10() + 3.) / 3.).clamp(0., 1.);
+fn meter(ui: &mut Ui, level: f32, threshold: f32, color: Color32) {
+    let (r, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 6.), Sense::hover());
+    let width = |rms: f32| r.width() * (rms.ln_1p() / 32768_f32.ln_1p()).clamp(0., 1.);
+    let rms = level * 32768.;
     ui.painter().rect_filled(r, 3, BORDER);
     ui.painter().rect_filled(
-        egui::Rect::from_min_size(r.min, vec2(r.width() * ratio, r.height())),
+        egui::Rect::from_min_size(r.min, vec2(width(rms), r.height())),
         3,
         color,
     );
+    ui.painter().vline(
+        r.left() + width(threshold),
+        r.expand(2.).y_range(),
+        Stroke::new(1.5_f32, TEXT),
+    );
+    hit.on_hover_text(format!(
+        "Peak RMS {rms:.0}  ·  Noise threshold {threshold:.0}"
+    ));
 }
 
 fn choose_picture() -> Option<PathBuf> {
