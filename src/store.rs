@@ -26,12 +26,49 @@ impl Line {
     pub fn format(&self) -> String {
         format!("{}: {}", self.name, self.text)
     }
+    pub fn same_speaker(&self, next: &Self) -> bool {
+        self.name == next.name && self.me == next.me
+    }
+
+    pub fn continues_sentence_with(&self, next: &Self) -> bool {
+        self.same_speaker(next)
+            && self.duration > 0.
+            && next.at - (self.at + self.duration) <= 1.5
+            && !self
+                .text
+                .trim_end()
+                .trim_end_matches(['"', '\'', '”', '’', '»', ')', ']', '}', '」', '』'])
+                .ends_with([
+                    '.', '!', '?', '…', '。', '！', '？', '؟', '।', '॥', '።', '։',
+                ])
+    }
     pub fn questions(&self) -> usize {
         let n = self.text.matches(['?', '？', '؟']).count();
         let mut words = self.text.split_whitespace();
         let first = words.next().unwrap_or("").to_lowercase();
         if n==0 && words.take(2).count()==2 && "what why how when where who which can could would should do does did is are will shall have has".split_whitespace().any(|w|w==first) {1} else {n}
     }
+}
+
+pub fn transcript_text(lines: &[Line], line_break: &str) -> String {
+    let mut text = String::new();
+    let mut previous: Option<&Line> = None;
+    for line in lines {
+        match previous {
+            Some(prev) if prev.continues_sentence_with(line) => text.push(' '),
+            Some(prev) if prev.same_speaker(line) => text.push_str(line_break),
+            prev => {
+                if prev.is_some() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&line.name);
+                text.push_str(": ");
+            }
+        }
+        text.push_str(line.text.trim());
+        previous = Some(line);
+    }
+    text
 }
 
 type Counts = BTreeMap<String, usize>;
@@ -260,8 +297,8 @@ impl Transcript {
             "# Transcription Log\n\n**Created:** {}\n\n",
             self.start.format("%Y-%m-%d %H:%M:%S")
         );
-        for line in lines {
-            md.push_str(&line.format());
+        if !lines.is_empty() {
+            md.push_str(&transcript_text(lines, "  \n"));
             md.push_str("\n\n");
         }
         write_atomic(&self.path, md.as_bytes())

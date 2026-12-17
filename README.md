@@ -61,7 +61,7 @@ The app opens at 460 × 440 and resizes down to 340 × 210. Minimize it normally
 
 | Control | Effect |
 | --- | --- |
-| **Transcript** | Follows new lines. Scroll up to read earlier speech and scroll back to the bottom to resume following. Use the copy icon for the full speaker-labelled text. |
+| **Transcript** | Groups consecutive speech under one speaker name and joins nearby fragments when the previous one has no sentence ending. Scroll up to read earlier speech and scroll back to the bottom to resume following. The copy icon and saved transcript use the same speaker grouping. |
 | **Questions** or **Cmd+K** on Mac, **Ctrl+K** on Windows | Review spoken questions or type your own and press Enter. Click a speaker timestamp to jump to the transcript. Escape returns to the transcript. |
 | **Details** | Check audio levels, device names, echo cancellation and live checks. Click a speaker here or in the transcript to rename them. |
 | **Microphone icon** | Mutes or unmutes your mic for transcription only. Your conference app is unaffected. |
@@ -72,7 +72,7 @@ The app opens at 460 × 440 and resizes down to 340 × 210. Minimize it normally
 
 The app checks each source every 20 ms. By default, a **0.75-second pause** sends the speech so far for transcription. A brief click during a pause is ignored. If Windows stops delivering playback audio, the app counts any quiet audio already received toward the pause. **Transcribing…** appears while the speech engine works. Continuous speech is split at 12 seconds by default. **Split now** and a Teams speaker change can also end a segment early.
 
-On Windows the app looks for the active speaker in Teams compact view. Other calls use **Remote**. Speaker attribution and statistics are estimates.
+On Windows the app checks Teams compact view and the speaker highlights on visible tiles in the full meeting window. When it confirms a new named speaker, it moves the playback audio boundary back one second to allow for Teams' highlight delay. This adds about one second before Teams system audio reaches transcription. Switching to **Remote** keeps the preceding audio with the last known speaker.
 
 Each meeting writes a Markdown transcript, a separate `-stats.json` file and updates `speaker-profiles.json`. Meetings started in the same second have distinct filenames. Raw audio stays in memory. Start a **New recording** while an earlier meeting finishes saving if needed.
 

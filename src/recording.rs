@@ -155,8 +155,59 @@ impl Active {
         }
         Ok(())
     }
+
+    fn release_playback(&mut self, through: f64, s: &Settings) -> Result<()> {
+        let mut result = Ok(());
+        self.gates[SYSTEM].release_held(through, s, |gate| {
+            if let Some(clip) = gate.flush(SYSTEM, &self.speakers[SYSTEM])
+                && result.is_ok()
+            {
+                result = enqueue(&self.tx, clip);
+            }
+        });
+        result
+    }
+
+    #[cfg(windows)]
+    fn teams_speaker(
+        &mut self,
+        name: String,
+        title: String,
+        in_meeting: bool,
+        at: Instant,
+        s: &Settings,
+    ) -> Result<()> {
+        let named = !name.is_empty();
+        let next = if named {
+            name
+        } else {
+            s.remote_speaker_name.clone()
+        };
+        let new_meeting = !title.is_empty() && title != self.title;
+        if self.speakers[SYSTEM] != next || new_meeting || !in_meeting {
+            let through = if named && in_meeting && !new_meeting {
+                at.saturating_duration_since(self.since)
+                    .saturating_sub(audio::TEAMS_LOOKBACK)
+                    .as_secs_f64()
+            } else {
+                // A missing highlight does not identify a new speaker in the
+                // earlier audio. Finish it with its current label.
+                f64::INFINITY
+            };
+            self.release_playback(through, s)?;
+            self.flush(SYSTEM)?;
+        }
+        self.gates[SYSTEM].hold_for_teams = in_meeting;
+        self.speakers[SYSTEM] = next;
+        if new_meeting {
+            self.title = title;
+        }
+        Ok(())
+    }
+
     fn split(&mut self, s: &Settings) -> Result<()> {
         self.flush_mic(s)?;
+        self.release_playback(f64::INFINITY, s)?;
         self.flush(SYSTEM)
     }
     fn finish(mut self, events: &Sender<Event>, s: &Settings) {
@@ -238,6 +289,7 @@ impl Engine {
                         };
                         let previous = std::mem::replace(&mut active, next);
                         active.speakers[SYSTEM] = previous.speakers[SYSTEM].clone();
+                        active.gates[SYSTEM].hold_for_teams = previous.gates[SYSTEM].hold_for_teams;
                         active.title = previous.title.clone();
                         previous.finish(&self.events, s);
                         sample_index = 0;
@@ -255,20 +307,13 @@ impl Engine {
                         muted = value;
                     }
                     #[cfg(windows)]
-                    Ok(Input::Speaker(name, title)) => {
-                        let new = if name.is_empty() {
-                            s.remote_speaker_name.clone()
-                        } else {
-                            name
-                        };
-                        if active.speakers[SYSTEM] != new {
-                            active.flush(SYSTEM)?;
-                            active.gates[SYSTEM] = Gate::default();
-                        }
-                        active.speakers[SYSTEM] = new;
-                        if !title.is_empty() {
-                            active.title = title;
-                        }
+                    Ok(Input::Speaker {
+                        name,
+                        title,
+                        in_meeting,
+                        at,
+                    }) => {
+                        active.teams_speaker(name, title, in_meeting, at, s)?;
                     }
                     Ok(Input::Rename(old, new)) => {
                         if active.tx.try_send(Work::Rename(old, new)).is_err() {
@@ -286,6 +331,14 @@ impl Engine {
                 }
                 if tick.elapsed() >= Duration::from_millis(80) {
                     tick = Instant::now();
+                    if active.gates[SYSTEM].hold_for_teams {
+                        active.release_playback(
+                            tick.saturating_duration_since(active.since)
+                                .saturating_sub(audio::TEAMS_HOLDBACK)
+                                .as_secs_f64(),
+                            s,
+                        )?;
+                    }
                     let mut levels = [0.; 2];
                     for (src, level) in levels.iter_mut().enumerate() {
                         if active.gates[src].idle(s) {
@@ -682,6 +735,55 @@ mod tests {
             "Check with Alex."
         );
         service.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn teams_handoff_uses_the_previous_second_of_playback() {
+        let s = Settings::default();
+        let (tx, work) = bounded(4);
+        let since = Instant::now();
+        let mut active = Active {
+            id: 1,
+            tx,
+            since,
+            gates: Default::default(),
+            echo: None,
+            speakers: ["Me".into(), "First".into()],
+            title: "Teams call".into(),
+        };
+        let gate = &mut active.gates[SYSTEM];
+        gate.hold_for_teams = true;
+        let samples = [vec![0.1; RATE], vec![0.2; RATE]].concat();
+        gate.push(
+            &samples,
+            RATE as u32,
+            3.,
+            &s,
+            |_| {},
+            |_| panic!("audio was not held"),
+        );
+        active.release_playback(1.92, &s).unwrap();
+        active
+            .teams_speaker(
+                "Second".into(),
+                "Teams call".into(),
+                true,
+                since + Duration::from_secs(3),
+                &s,
+            )
+            .unwrap();
+        active.split(&s).unwrap();
+
+        for (name, level) in [("First", 0.1), ("Second", 0.2)] {
+            let Work::Audio(clip) = work.try_recv().unwrap() else {
+                panic!("expected playback audio");
+            };
+            assert_eq!(clip.speaker, name);
+            assert_eq!(clip.duration, 1.);
+            assert_eq!(clip.samples, vec![level; RATE]);
+        }
+        assert!(work.is_empty());
     }
 
     #[test]

@@ -21,7 +21,12 @@ pub enum Input {
     Frame(usize, u32, Vec<f32>),
     Fault(String),
     #[cfg(windows)]
-    Speaker(String, String),
+    Speaker {
+        name: String,
+        title: String,
+        in_meeting: bool,
+        at: Instant,
+    },
     Mute(bool),
     Rename(String, String),
     Split,
@@ -172,6 +177,9 @@ pub struct Clip {
 
 pub const FRAME: usize = RATE / 50;
 const MIN_VOICE: usize = FRAME * 3;
+pub const TEAMS_LOOKBACK: Duration = Duration::from_secs(1);
+// Leave one capture tick for an already queued speaker event to reach the gate.
+pub const TEAMS_HOLDBACK: Duration = Duration::from_millis(TEAMS_LOOKBACK.as_millis() as u64 + 80);
 
 // Integration over each 16 kHz sample interval. Carry fractional samples across
 // device callbacks so 44.1 kHz and 48 kHz sources keep their own clocks.
@@ -188,6 +196,8 @@ pub struct Gate {
     resuming: usize,
     pub peak: f32,
     last: Option<Instant>,
+    pub hold_for_teams: bool,
+    held: VecDeque<(f64, Vec<f32>, f32)>,
 }
 
 impl Gate {
@@ -218,14 +228,33 @@ impl Gate {
                     if self.frame.len() == FRAME {
                         let time = now - (data.len() - i - 1) as f64 / rate as f64;
                         process(self.frame.as_mut_slice().try_into().unwrap());
-                        if self.analyze(time, s) {
-                            emit(self);
+                        let rms = frame_rms(&self.frame);
+                        self.peak = self.peak.max(rms);
+                        let mut frame = std::mem::take(&mut self.frame);
+                        if self.hold_for_teams {
+                            self.held.push_back((time, frame, rms));
+                        } else {
+                            let ready = self.analyze(&mut frame, time, rms, s);
+                            self.frame = frame;
+                            if ready {
+                                emit(self);
+                            }
                         }
                     }
                 }
             }
         }
     }
+
+    pub fn release_held(&mut self, through: f64, s: &Settings, mut emit: impl FnMut(&mut Self)) {
+        while self.held.front().is_some_and(|(at, _, _)| *at <= through) {
+            let (at, mut frame, rms) = self.held.pop_front().unwrap();
+            if self.analyze(&mut frame, at, rms, s) {
+                emit(self);
+            }
+        }
+    }
+
     /// Complete a partial device callback, then drain the echo filter in
     /// 16 kHz frames. Never feed 16 kHz padding through a 44.1/48 kHz resampler.
     pub fn drain(
@@ -242,13 +271,14 @@ impl Gate {
             self.frame.resize(FRAME, 0.);
             process(self.frame.as_mut_slice().try_into().unwrap());
             // The caller flushes once immediately after this short tail.
-            self.analyze(now - (i * FRAME) as f64 / RATE as f64, s);
+            let mut frame = std::mem::take(&mut self.frame);
+            let rms = frame_rms(&frame);
+            self.analyze(&mut frame, now - (i * FRAME) as f64 / RATE as f64, rms, s);
+            self.frame = frame;
         }
     }
 
-    fn analyze(&mut self, time: f64, s: &Settings) -> bool {
-        let rms = (self.frame.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
-        self.peak = self.peak.max(rms);
+    fn analyze(&mut self, frame: &mut Vec<f32>, time: f64, rms: f32, s: &Settings) -> bool {
         if rms * 32768. >= s.silence_threshold {
             if self.speech.is_empty() {
                 self.start = (time - (self.lead.len() + FRAME) as f64 / RATE as f64).max(0.);
@@ -263,7 +293,7 @@ impl Gate {
                 self.quiet = 0;
             }
         } else if self.speech.is_empty() {
-            self.lead.extend(self.frame.drain(..));
+            self.lead.extend(frame.drain(..));
             while self.lead.len() > RATE / 5 {
                 self.lead.pop_front();
             }
@@ -271,7 +301,7 @@ impl Gate {
         } else {
             self.quiet += FRAME + std::mem::take(&mut self.resuming);
         }
-        self.speech.append(&mut self.frame);
+        self.speech.append(frame);
         self.quiet >= (s.silence_duration * RATE as f32) as usize
             || self.speech.len() >= s.record_seconds as usize * RATE
     }
@@ -281,7 +311,11 @@ impl Gate {
         // once, then use wall time only for the missing callbacks.
         !self.speech.is_empty()
             && self.last.is_some_and(|t| {
-                let gap = t.elapsed();
+                let gap = if self.hold_for_teams {
+                    t.elapsed().saturating_sub(TEAMS_HOLDBACK)
+                } else {
+                    t.elapsed()
+                };
                 gap >= Duration::from_millis(80)
                     && gap.as_secs_f32() + self.quiet as f32 / RATE as f32 >= s.silence_duration
             })
@@ -311,6 +345,10 @@ impl Gate {
             duration: voiced as f64 / RATE as f64,
         })
     }
+}
+
+fn frame_rms(frame: &[f32]) -> f32 {
+    (frame.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt()
 }
 
 #[cfg(test)]

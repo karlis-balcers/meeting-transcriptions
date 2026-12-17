@@ -118,7 +118,7 @@ struct View {
     transcribing: bool,
     path: Option<PathBuf>,
     lines: Vec<Line>,
-    heights: HashMap<usize, f32>,
+    heights: HashMap<usize, (usize, bool, f32)>,
     width: f32,
     locate: Option<usize>,
     scroll_questions: bool,

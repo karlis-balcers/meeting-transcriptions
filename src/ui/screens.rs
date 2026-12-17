@@ -401,14 +401,36 @@ impl App {
                     });
                 }
                 ui.add_space(2.);
-                for line in &v.lines {
+                let mut start = 0;
+                while start < v.lines.len() {
+                    let mut end = start + 1;
+                    while end < v.lines.len() {
+                        let previous = &v.lines[end - 1];
+                        if !previous.continues_sentence_with(&v.lines[end])
+                            || previous.questions() > 0
+                            || !previous.hits.is_empty()
+                            || !previous.fact.is_empty()
+                        {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    let heading = start == 0 || !v.lines[start - 1].same_speaker(&v.lines[start]);
+                    let lines = &v.lines[start..end];
+                    start = end;
+                    let first = &lines[0];
+                    let line = &lines[lines.len() - 1];
                     let top = ui.cursor().top();
-                    if locate == Some(line.id) {
+                    if let Some(id) = locate
+                        && lines.iter().any(|line| line.id == id)
+                    {
                         ui.scroll_to_cursor(Some(Align::Min));
                     }
                     // Skip text layout and painting for measured turns outside
                     // the visible area. The scroll range still covers every line.
-                    if let Some(&height) = v.heights.get(&line.id)
+                    if let Some(&(first_id, cached_heading, height)) = v.heights.get(&line.id)
+                        && first_id == first.id
+                        && cached_heading == heading
                         && (top > ui.clip_rect().bottom() || top + height < ui.clip_rect().top())
                     {
                         ui.add_space(height);
@@ -432,11 +454,19 @@ impl App {
                     } else {
                         None
                     };
-                    if turn(ui, line, v.color(&line.name), photo.as_ref(), reply) {
+                    if turn(
+                        ui,
+                        lines,
+                        heading,
+                        v.color(&line.name),
+                        photo.as_ref(),
+                        reply,
+                    ) {
                         selected = Some(line.name.clone());
                     }
                     ui.add_space(6.);
-                    v.heights.insert(line.id, ui.cursor().top() - top);
+                    v.heights
+                        .insert(line.id, (first.id, heading, ui.cursor().top() - top));
                 }
                 if v.transcribing && !v.lines.is_empty() {
                     ui.colored_label(MUTED, "Transcribing…");
