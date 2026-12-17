@@ -180,6 +180,15 @@ impl View {
     }
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum Shutdown {
+    #[default]
+    Idle,
+    Confirm,
+    Finish,
+    Quit,
+}
+
 struct App {
     settings: Settings,
     draft: Option<Settings>,
@@ -200,7 +209,7 @@ struct App {
     counter: u64,
     pending: Option<u64>,
     saving: HashSet<u64>,
-    closing: bool,
+    shutdown: Shutdown,
     error: String,
     profiles: Option<Speakers>,
     delete: String,
@@ -242,7 +251,7 @@ impl App {
             counter: 0,
             pending: None,
             saving: HashSet::new(),
-            closing: false,
+            shutdown: Shutdown::Idle,
             profiles: None,
             delete: String::new(),
             avatars: HashMap::new(),
@@ -491,16 +500,6 @@ impl App {
                 _ => {}
             }
         }
-        if self.auto
-            && self.commands.is_none()
-            && self.draft.is_none()
-            && !self.audio_open
-            && self.profiles.is_none()
-            && (!self.settings.local() || self.local.is_some())
-            && !self.closing
-        {
-            self.start(false);
-        }
         if let Some(start) = self.view.start {
             self.view.duration = start.elapsed().as_secs();
         }
@@ -546,31 +545,55 @@ mod screens;
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.process();
-        if ctx.input(|i| i.viewport().close_requested())
-            && (self.commands.is_some() || !self.saving.is_empty())
-        {
-            self.closing = true;
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested {
+            if self.shutdown == Shutdown::Quit {
+                return;
+            }
+            if self.shutdown == Shutdown::Idle {
+                if self.commands.is_none() && self.saving.is_empty() {
+                    return;
+                }
+                self.shutdown = Shutdown::Confirm;
+            }
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
-        if self.closing && self.pending.is_none() {
+        if self.shutdown == Shutdown::Finish && self.pending.is_none() {
             if self.commands.is_some() {
                 self.stop();
             }
             if self.saving.is_empty() {
-                self.closing = false;
                 if self.error.is_empty() {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    self.quit(ctx);
+                } else {
+                    self.shutdown = Shutdown::Idle;
                 }
             }
+        }
+        if self.shutdown == Shutdown::Quit {
+            return;
+        }
+        if self.shutdown == Shutdown::Idle
+            && self.auto
+            && self.commands.is_none()
+            && self.draft.is_none()
+            && !self.audio_open
+            && self.profiles.is_none()
+            && (!self.settings.local() || self.local.is_some())
+        {
+            self.start(false);
         }
         if std::mem::take(&mut self.minimize)
             && self.commands.is_some()
             && self.error.is_empty()
-            && !self.closing
+            && self.shutdown == Shutdown::Idle
         {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
         }
         self.draw(ctx);
+        if self.shutdown == Shutdown::Confirm {
+            self.confirm_quit(ctx);
+        }
         if self.screenshot.is_some() && self.view.lines.len() >= 4 {
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
             if let Some(image) = ctx.input(|i| {
@@ -597,13 +620,20 @@ impl eframe::App for App {
                 ) {
                     eprintln!("{e}");
                 }
-                self.closing = true;
+                self.shutdown = Shutdown::Finish;
             }
         }
-        if self.commands.is_some() || !self.saving.is_empty() || self.loading || self.closing {
+        if self.commands.is_some()
+            || !self.saving.is_empty()
+            || self.loading
+            || self.shutdown == Shutdown::Finish
+        {
             let interval = if ctx.input(|i| i.viewport().minimized == Some(true)) {
                 1000
-            } else if self.view.tab == Tab::Details || self.closing || self.loading {
+            } else if self.view.tab == Tab::Details
+                || self.shutdown == Shutdown::Finish
+                || self.loading
+            {
                 80
             } else {
                 200

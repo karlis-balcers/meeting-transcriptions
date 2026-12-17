@@ -49,7 +49,7 @@ Leave both sources on for a call, or click **Microphone + system audio** to chan
 
 ### During a meeting
 
-The app opens at 460 × 440 and resizes down to 340 × 210. Minimize it normally or enable **Settings → Minimize when recording starts**. Recording and saving continue in the background. Closing the window ends capture and waits for pending transcripts.
+The app opens at 460 × 440 and resizes down to 340 × 210. Minimize it normally or enable **Settings → Minimize when recording starts**. Recording and saving continue in the background. If you close the window during a recording or while a transcript is saving, choose **Finish and quit** to stop recording and save the remaining transcription, **Quit now** to discard unfinished transcription and keep saved text, or **Keep open** to continue.
 
 | Control | Effect |
 | --- | --- |
