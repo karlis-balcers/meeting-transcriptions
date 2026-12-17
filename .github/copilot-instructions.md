@@ -1,5 +1,7 @@
 # Meeting Transcriptions
 
+This is a public open-source repository. Follow the [privacy rules](../AGENTS.md) for all contributions. Keep developers' personal details and company affiliations private.
+
 The app is a Rust desktop executable for macOS and Windows. Keep first launch offline in packaged builds. Never install tools or start external services on startup.
 
 - `src/ui.rs`, `src/ui/` and `src/preferences.rs` use eframe. Keep the 340 × 210 layout usable and show statistics after Stop. Run device enumeration, model loading, downloads and recording off the render thread.

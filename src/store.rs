@@ -16,6 +16,9 @@ pub struct Line {
     pub name: String,
     pub me: bool,
     pub at: f64,
+    // Audio clock at the last voiced frame. Talk time excludes pauses,
+    // so at + duration can be much earlier than the actual end.
+    pub end: f64,
     pub duration: f64,
     pub text: String,
     pub mood: String,
@@ -30,17 +33,28 @@ impl Line {
         self.name == next.name && self.me == next.me
     }
 
+    pub fn speech_end(&self) -> f64 {
+        if self.end > self.at {
+            self.end
+        } else {
+            self.at + self.duration
+        }
+    }
+
     pub fn continues_sentence_with(&self, next: &Self) -> bool {
-        self.same_speaker(next)
-            && self.duration > 0.
-            && next.at - (self.at + self.duration) <= 1.5
-            && !self
-                .text
-                .trim_end()
-                .trim_end_matches(['"', '\'', '”', '’', '»', ')', ']', '}', '」', '』'])
-                .ends_with([
-                    '.', '!', '?', '…', '。', '！', '？', '؟', '।', '॥', '።', '։',
-                ])
+        if !self.same_speaker(next) || self.duration <= 0. || next.at - self.speech_end() > 1.5 {
+            return false;
+        }
+        let text = self
+            .text
+            .trim_end()
+            .trim_end_matches(['"', '\'', '”', '’', '»', ')', ']', '}', '」', '』']);
+        !text.ends_with([
+            '.', '!', '?', '…', '。', '！', '？', '؟', '।', '॥', '።', '։',
+        ]) || matches!(
+            text.split_whitespace().next_back(),
+            Some("Dr." | "Mr." | "Mrs." | "Ms." | "Prof." | "e.g." | "i.e.")
+        )
     }
     pub fn questions(&self) -> usize {
         let n = self.text.matches(['?', '？', '؟']).count();
@@ -50,12 +64,29 @@ impl Line {
     }
 }
 
+pub fn sentence_text(lines: &[Line]) -> String {
+    let mut text = String::new();
+    for line in lines {
+        let part = line.text.trim();
+        if !text.is_empty()
+            && !part.starts_with([
+                ',', '.', '?', '!', ':', ';', '…', '。', '，', '！', '？', '؟', ')', ']',
+            ])
+            && !text.ends_with(['(', '[', '“', '«'])
+        {
+            text.push(' ');
+        }
+        text.push_str(part);
+    }
+    text
+}
+
 pub fn transcript_text(lines: &[Line], line_break: &str) -> String {
     let mut text = String::new();
     let mut previous: Option<&Line> = None;
-    for line in lines {
+    for group in lines.chunk_by(Line::continues_sentence_with) {
+        let line = &group[0];
         match previous {
-            Some(prev) if prev.continues_sentence_with(line) => text.push(' '),
             Some(prev) if prev.same_speaker(line) => text.push_str(line_break),
             prev => {
                 if prev.is_some() {
@@ -65,7 +96,7 @@ pub fn transcript_text(lines: &[Line], line_break: &str) -> String {
                 text.push_str(": ");
             }
         }
-        text.push_str(line.text.trim());
+        text.push_str(&sentence_text(group));
         previous = Some(line);
     }
     text
@@ -203,7 +234,7 @@ pub fn stats(lines: &[Line]) -> Stats {
             && p.name != l.name
         {
             *edges.entry((&p.name, &l.name)).or_insert(0) += 1;
-            if p.at + p.duration > l.at + 0.25 {
+            if p.speech_end() > l.at + 0.25 {
                 s.interruptions += 1;
             }
         }
@@ -334,6 +365,45 @@ fn stats_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grouping_uses_speech_end_punctuation_and_both_speaker_fields() {
+        let part = |name: &str, at: f64, text: &str| Line {
+            name: name.into(),
+            at,
+            duration: 0.5,
+            text: text.into(),
+            ..Default::default()
+        };
+        let lines = [
+            Line {
+                end: 3.,
+                ..part("A", 0., "Can you ask")
+            },
+            part("A", 3.8, "Dr."),
+            part("A", 4.5, "Smith"),
+            part("A", 5., ", please?”"),
+            part("A", 5.6, "We need"),
+            part("B", 6.2, "more time"),
+            Line {
+                me: true,
+                ..part("B", 7., "today")
+            },
+            Line {
+                me: true,
+                ..part("B", 10., "Later.")
+            },
+        ];
+        let expected =
+            "A: Can you ask Dr. Smith, please?”\nWe need\n\nB: more time\n\nB: today\nLater.";
+        assert_eq!(transcript_text(&lines, "\n"), expected);
+        let dir = tempfile::tempdir().unwrap();
+        let log = Transcript::create(dir.path(), Local::now()).unwrap();
+        log.save(&lines).unwrap();
+        assert!(fs::read_to_string(log.path).unwrap().ends_with(
+            "A: Can you ask Dr. Smith, please?”  \nWe need\n\nB: more time\n\nB: today  \nLater.\n\n"
+        ));
+    }
+
     #[test]
     fn fast_restarts_never_truncate_or_lose_profile_updates() {
         let dir = tempfile::tempdir().unwrap();

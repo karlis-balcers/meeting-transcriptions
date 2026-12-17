@@ -61,7 +61,7 @@ impl Question {
             lines[i + 1..]
                 .iter()
                 .take(3)
-                .take_while(|l| l.at <= question.at + question.duration + 45. && l.questions() == 0)
+                .take_while(|l| l.at <= question.speech_end() + 45. && l.questions() == 0)
                 .find(|l| l.name != question.name)
                 .or_else(|| {
                     self.excerpt

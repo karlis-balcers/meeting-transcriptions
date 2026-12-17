@@ -116,6 +116,7 @@ struct View {
     duration: u64,
     levels: [f32; 2],
     transcribing: bool,
+    drafts: [Option<(String, String)>; 2],
     path: Option<PathBuf>,
     lines: Vec<Line>,
     heights: HashMap<usize, (usize, bool, f32)>,
@@ -142,7 +143,8 @@ impl View {
     fn line(&mut self, line: Line) {
         self.stats = None;
         if let Some(existing) = self.lines.iter_mut().rev().find(|l| l.id == line.id) {
-            self.heights.remove(&line.id);
+            // A note on any fragment can change the height of its whole group.
+            self.heights.clear();
             *existing = line;
             return;
         }
@@ -447,11 +449,17 @@ impl App {
                     view.title = title;
                 }
                 Event::Transcribing(id, busy) if view.id == id => view.transcribing = busy,
+                Event::Draft(id, src, draft) if view.id == id => view.drafts[src] = draft,
                 Event::Line(id, line) if view.id == id => view.line(line),
                 Event::Rename(id, old, name) if view.id == id => {
                     for l in &mut view.lines {
                         if l.name == old {
                             l.name.clone_from(&name);
+                        }
+                    }
+                    for (speaker, _) in view.drafts.iter_mut().flatten() {
+                        if *speaker == old {
+                            speaker.clone_from(&name);
                         }
                     }
                     if let Some(color) = view.colors.remove(&old) {
@@ -465,7 +473,7 @@ impl App {
                 }
                 Event::Answer(id, line, result) if view.id == id => {
                     if let Some(q) = view.questions.iter_mut().find(|q| q.line == Some(line)) {
-                        view.heights.remove(&line);
+                        view.heights.clear();
                         q.reply = result.map_or(Reply::Waiting, Reply::from_result);
                     }
                 }
@@ -491,6 +499,7 @@ impl App {
                         self.pending = None;
                     }
                     if id == view.id {
+                        view.drafts = Default::default();
                         self.commands = None;
                         self.pending = None;
                         view.start = None;

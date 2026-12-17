@@ -18,9 +18,9 @@ pub const MIC: usize = 0;
 pub const SYSTEM: usize = 1;
 
 pub enum Input {
-    Frame(usize, u32, Vec<f32>),
+    Frame(usize, u32, Vec<f32>, Instant),
     Fault(String),
-    #[cfg(windows)]
+    #[cfg(any(windows, all(test, target_os = "macos")))]
     Speaker {
         name: String,
         title: String,
@@ -137,6 +137,7 @@ fn stream(device: Device, source: usize, tx: &Sender<Input>) -> Result<Stream> {
                         ));
                         return;
                     }
+                    let at = Instant::now();
                     let mono = data
                         .chunks_exact(channels)
                         .map(|frame| {
@@ -147,7 +148,7 @@ fn stream(device: Device, source: usize, tx: &Sender<Input>) -> Result<Stream> {
                                 / channels as f32
                         })
                         .collect();
-                    let _ = data_tx.send(Input::Frame(source, rate, mono));
+                    let _ = data_tx.send(Input::Frame(source, rate, mono, at));
                 },
                 on_error,
                 None,
@@ -172,14 +173,17 @@ pub struct Clip {
     pub speaker: String,
     pub samples: Vec<f32>,
     pub at: f64,
+    pub end: f64,
     pub duration: f64,
 }
 
 pub const FRAME: usize = RATE / 50;
 const MIN_VOICE: usize = FRAME * 3;
-pub const TEAMS_LOOKBACK: Duration = Duration::from_secs(1);
-// Leave one capture tick for an already queued speaker event to reach the gate.
-pub const TEAMS_HOLDBACK: Duration = Duration::from_millis(TEAMS_LOOKBACK.as_millis() as u64 + 80);
+const TEAMS_LOOKBACK: f64 = 1.;
+const PAUSE_SEARCH: f64 = 0.32;
+const PAUSE_FRAMES: usize = 5;
+const TEAMS_HOLDBACK: f64 =
+    TEAMS_LOOKBACK + PAUSE_SEARCH + (PAUSE_FRAMES * FRAME) as f64 / RATE as f64;
 
 // Integration over each 16 kHz sample interval. Carry fractional samples across
 // device callbacks so 44.1 kHz and 48 kHz sources keep their own clocks.
@@ -191,7 +195,9 @@ pub struct Gate {
     lead: VecDeque<f32>,
     speech: Vec<f32>,
     start: f64,
+    end: f64,
     voiced: usize,
+    draft_len: usize,
     quiet: usize,
     resuming: usize,
     pub peak: f32,
@@ -255,6 +261,39 @@ impl Gate {
         }
     }
 
+    #[cfg(any(windows, test))]
+    pub fn teams_boundary(&self, observed: f64, change: bool, s: &Settings) -> f64 {
+        let target = observed - TEAMS_LOOKBACK;
+        if !change {
+            return observed - TEAMS_HOLDBACK;
+        }
+        // A highlight is approximate. Prefer the closest quiet interval of
+        // at least 100 ms followed by speech. With no pause, use exactly 1 s.
+        let mut best = target;
+        let mut distance = PAUSE_SEARCH;
+        let mut quiet = 0;
+        for (i, &(at, _, rms)) in self.held.iter().enumerate() {
+            if rms * 32768. < s.silence_threshold {
+                quiet += 1;
+            } else {
+                if quiet >= PAUSE_FRAMES {
+                    let before = self.held[i - quiet].0;
+                    let after = self.held[i - 1].0;
+                    let cut = target.max(before).min(after);
+                    if (cut - target).abs() <= distance {
+                        best = cut;
+                        distance = (cut - target).abs();
+                    }
+                }
+                quiet = 0;
+            }
+            if at > target + PAUSE_SEARCH && quiet == 0 {
+                break;
+            }
+        }
+        best
+    }
+
     /// Complete a partial device callback, then drain the echo filter in
     /// 16 kHz frames. Never feed 16 kHz padding through a 44.1/48 kHz resampler.
     pub fn drain(
@@ -281,7 +320,9 @@ impl Gate {
     fn analyze(&mut self, frame: &mut Vec<f32>, time: f64, rms: f32, s: &Settings) -> bool {
         if rms * 32768. >= s.silence_threshold {
             if self.speech.is_empty() {
-                self.start = (time - (self.lead.len() + FRAME) as f64 / RATE as f64).max(0.);
+                // Include the lead-in for recognition only. Timestamp the first
+                // voiced frame so a pause between two clips isn't shortened.
+                self.start = (time - FRAME as f64 / RATE as f64).max(0.);
                 self.speech.extend(self.lead.drain(..));
             }
             // Once a pause is established, a click spanning one or two
@@ -289,6 +330,7 @@ impl Gate {
             // confirming speech, even if it starts right at the deadline.
             self.resuming += FRAME;
             if self.quiet < MIN_VOICE || self.resuming >= MIN_VOICE {
+                self.end = time;
                 self.voiced += std::mem::take(&mut self.resuming);
                 self.quiet = 0;
             }
@@ -302,17 +344,22 @@ impl Gate {
             self.quiet += FRAME + std::mem::take(&mut self.resuming);
         }
         self.speech.append(frame);
+        let limit = s.record_seconds as usize * RATE;
         self.quiet >= (s.silence_duration * RATE as f32) as usize
-            || self.speech.len() >= s.record_seconds as usize * RATE
+            || self.speech.len() >= limit
+            // Prefer a brief word break near the hard limit to a cut mid-word.
+            || (self.speech.len() + RATE >= limit && self.quiet >= FRAME * 8 && self.resuming == 0)
     }
 
     pub fn idle(&self, s: &Settings) -> bool {
         // A loopback device can stop mid-pause. Count the quiet samples
         // once, then use wall time only for the missing callbacks.
         !self.speech.is_empty()
+            && self.held.is_empty()
             && self.last.is_some_and(|t| {
                 let gap = if self.hold_for_teams {
-                    t.elapsed().saturating_sub(TEAMS_HOLDBACK)
+                    t.elapsed()
+                        .saturating_sub(Duration::from_secs_f64(TEAMS_HOLDBACK))
                 } else {
                     t.elapsed()
                 };
@@ -321,7 +368,18 @@ impl Gate {
             })
     }
 
+    // Snapshot only the current speaker's released audio. Keep the final
+    // recognition window intact so its wording can supersede the entire draft.
+    pub fn draft(&mut self) -> Option<Vec<f32>> {
+        if self.speech.len() < self.draft_len + RATE || self.quiet > 0 || self.voiced < MIN_VOICE {
+            return None;
+        }
+        self.draft_len = self.speech.len();
+        Some(self.speech.clone())
+    }
+
     pub fn flush(&mut self, source: usize, speaker: &str) -> Option<Clip> {
+        self.draft_len = 0;
         let mut samples = std::mem::take(&mut self.speech);
         let resuming = std::mem::take(&mut self.resuming);
         let voiced = std::mem::take(&mut self.voiced) + resuming;
@@ -342,6 +400,7 @@ impl Gate {
             speaker: speaker.to_owned(),
             samples,
             at: self.start,
+            end: self.end,
             duration: voiced as f64 / RATE as f64,
         })
     }
@@ -428,6 +487,55 @@ mod tests {
             assert!(gate.flush(MIC, "Me").is_none());
         }
     }
+    #[test]
+    fn a_short_gap_near_the_limit_preserves_the_next_word_and_resets_the_draft() {
+        let s = Settings {
+            record_seconds: 4,
+            ..Default::default()
+        };
+        let mut gate = Gate::default();
+        assert!(feed(&mut gate, &s, 0.1, 49).is_empty());
+        assert!(gate.draft().is_none());
+        assert!(feed(&mut gate, &s, 0.1, 1).is_empty());
+        assert_eq!(gate.draft().unwrap(), vec![0.1; RATE]);
+        assert!(gate.draft().is_none());
+        assert!(feed(&mut gate, &s, 0.1, 100).is_empty());
+        assert_eq!(gate.draft().unwrap().len(), RATE * 3);
+        assert_eq!(feed(&mut gate, &s, 0., 8)[0].duration, 3.);
+        assert!(feed(&mut gate, &s, 0.2, 50).is_empty());
+        assert_eq!(gate.draft().unwrap(), vec![0.2; RATE]);
+        assert_eq!(gate.flush(SYSTEM, "Next").unwrap().samples, vec![0.2; RATE]);
+    }
+
+    #[test]
+    fn internal_pauses_are_excluded_from_talk_time_but_not_the_clip_end() {
+        let s = Settings::default();
+        let mut gate = Gate::default();
+        let mut clips = vec![];
+        let audio = [
+            vec![0.; RATE / 2],
+            vec![0.1; RATE],
+            vec![0.; RATE / 2],
+            vec![0.1; RATE],
+            vec![0.; RATE / 2],
+            vec![0.1; RATE],
+            vec![0.; RATE],
+        ]
+        .concat();
+        gate.push(
+            &audio,
+            RATE as u32,
+            5.5,
+            &s,
+            |_| {},
+            |g| clips.extend(g.flush(MIC, "Me")),
+        );
+        assert_eq!(clips.len(), 1);
+        assert!((clips[0].at - 0.5).abs() < 0.001);
+        assert_eq!(clips[0].duration, 3.);
+        assert_eq!(clips[0].end, 4.5);
+    }
+
     #[test]
     fn long_speech_is_bounded_and_stop_flushes_once() {
         let mut gate = Gate::default();

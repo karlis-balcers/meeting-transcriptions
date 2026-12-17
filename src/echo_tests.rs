@@ -27,12 +27,14 @@ fn duplex(render: &[f32], mic: &[f32], enabled: bool) -> Vec<Clip> {
         .enumerate()
     {
         let expanded: Vec<_> = r.iter().flat_map(|x| [*x; 3]).collect();
-        let push_mic = |a: &mut Active| a.push(MIC, RATE as u32, m, &s).unwrap();
+        let push_mic = |a: &mut Active| a.push(MIC, RATE as u32, m, Instant::now(), &s).unwrap();
         if i % 3 == 0 {
             push_mic(&mut active);
         }
         for block in expanded.as_chunks::<{ FRAME * 3 / 2 }>().0 {
-            active.push(SYSTEM, 48000, block, &s).unwrap();
+            active
+                .push(SYSTEM, 48000, block, Instant::now(), &s)
+                .unwrap();
         }
         if i % 3 != 0 {
             push_mic(&mut active);
@@ -134,7 +136,9 @@ fn split_drains_odd_device_callbacks_without_loopback() {
     for rate in [48000, 44100] {
         let data = vec![0.1; rate as usize / 10 + 512];
         for callback in data.chunks(512) {
-            active.push(MIC, rate, callback, &s).unwrap();
+            active
+                .push(MIC, rate, callback, Instant::now(), &s)
+                .unwrap();
         }
         active.split(&s).unwrap();
         let Work::Audio(clip) = work.try_recv().unwrap() else {
@@ -147,47 +151,47 @@ fn split_drains_odd_device_callbacks_without_loopback() {
 }
 
 #[cfg(target_os = "macos")]
+fn synthesize(text: &str, voice: &[&str]) -> Vec<f32> {
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let aiff = dir.path().join("voice.aiff");
+    let wav = dir.path().join("voice.wav");
+    assert!(
+        Command::new("say")
+            .args(voice)
+            .arg("-o")
+            .arg(&aiff)
+            .arg(text)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("afconvert")
+            .args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"])
+            .arg(aiff)
+            .arg(&wav)
+            .status()
+            .unwrap()
+            .success()
+    );
+    hound::WavReader::open(wav)
+        .unwrap()
+        .into_samples::<i16>()
+        .map(|s| s.unwrap() as f32 / 32768.)
+        .collect::<Vec<_>>()
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "uses macOS speech synthesis and the packaged Parakeet Ultra model"]
 fn speech_overlap() {
-    use std::process::Command;
     transcribe_cpp::disable_logging();
-    let dir = tempfile::tempdir().unwrap();
-    let synthesize = |name: &str, text: &str, voice: &[&str]| {
-        let aiff = dir.path().join(format!("{name}.aiff"));
-        let wav = dir.path().join(format!("{name}.wav"));
-        assert!(
-            Command::new("say")
-                .args(voice)
-                .arg("-o")
-                .arg(&aiff)
-                .arg(text)
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            Command::new("afconvert")
-                .args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"])
-                .arg(aiff)
-                .arg(&wav)
-                .status()
-                .unwrap()
-                .success()
-        );
-        hound::WavReader::open(wav)
-            .unwrap()
-            .into_samples::<i16>()
-            .map(|s| s.unwrap() as f32 / 32768.)
-            .collect::<Vec<_>>()
-    };
     let mut render = synthesize(
-        "playback",
         "Today our team will review the project plan and meet again on Friday.",
         &[],
     );
     let voice = synthesize(
-        "local",
         "I can send you the budget numbers tomorrow morning.",
         &["-v", "Samantha"],
     );
@@ -222,4 +226,93 @@ fn speech_overlap() {
         assert_eq!(transcript[MIC].contains("budget"), talk);
         assert_eq!(transcript[MIC].contains("tomorrow morning"), talk);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "uses macOS speech synthesis, simulated Teams polls and packaged Parakeet Ultra"]
+fn teams_drafts_and_saved_turns() {
+    transcribe_cpp::disable_logging();
+    let dir = tempfile::tempdir().unwrap();
+    let model = crate::speech::PARAKEET;
+    let speech = model
+        .load(&Path::new("target/Resources").join(model.file))
+        .unwrap();
+    let mut first = synthesize(
+        "Today our team will review the project plan and meet again on Friday.",
+        &[],
+    );
+    let second = synthesize(
+        "I can send you the budget numbers tomorrow morning.",
+        &["-v", "Samantha"],
+    );
+    first.resize(first.len().next_multiple_of(FRAME), 0.);
+    let (events, rx) = unbounded();
+    let engine = Engine {
+        events,
+        speech: Some(speech),
+        settings: Arc::new(Settings {
+            output_dir: dir.path().to_string_lossy().into(),
+            live_drafts: true,
+            mic: false,
+            ..Default::default()
+        }),
+    };
+    let (tx, frames) = unbounded();
+    let active = engine.begin(1).unwrap();
+    let since = active.since;
+    let worker = std::thread::spawn(move || engine.capture(frames, active, false));
+    let poll = |speaker: &str, at| {
+        tx.send(Input::Speaker {
+            name: speaker.into(),
+            title: "Test".into(),
+            in_meeting: true,
+            at,
+        })
+        .unwrap();
+    };
+    let change = since + Duration::from_secs_f64(first.len() as f64 / RATE as f64);
+    poll("First", since);
+    tx.send(Input::Frame(SYSTEM, RATE as u32, first, change))
+        .unwrap();
+    poll("First", change);
+    let mut draft = false;
+    let mut lines = vec![];
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match rx.recv_deadline(deadline).unwrap() {
+            Event::Draft(1, SYSTEM, Some((speaker, text))) if !draft => {
+                assert_eq!(speaker, "First");
+                println!("Live draft: {text}");
+                draft = true;
+                let end = change + Duration::from_secs_f64(second.len() as f64 / RATE as f64);
+                tx.send(Input::Frame(SYSTEM, RATE as u32, second.clone(), end))
+                    .unwrap();
+                poll("Second", change + Duration::from_secs(1));
+                tx.send(Input::Stop).unwrap();
+            }
+            Event::Draft(1, SYSTEM, None) => draft = false,
+            Event::Line(1, line) => {
+                assert!(!draft);
+                println!("Final: {}", line.format());
+                lines.push(line);
+            }
+            Event::Warning(_, msg) => panic!("{msg}"),
+            Event::Done(1, result) => {
+                let saved = std::fs::read_to_string(result.unwrap()).unwrap();
+                assert_eq!(lines.len(), 2);
+                for (line, name, phrase) in [
+                    (&lines[0], "First", "project plan"),
+                    (&lines[1], "Second", "budget numbers"),
+                ] {
+                    assert_eq!(line.name, name);
+                    assert!(line.text.to_lowercase().contains(phrase));
+                    assert_eq!(saved.matches(&line.format()).count(), 1);
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+    worker.join().unwrap();
 }

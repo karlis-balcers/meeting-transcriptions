@@ -10,7 +10,7 @@ mod recording;
 mod settings;
 mod speech;
 mod store;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod teams;
 mod ui;
 

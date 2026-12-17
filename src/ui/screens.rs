@@ -385,7 +385,7 @@ impl App {
             .animated(false)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if v.lines.is_empty() {
+                if v.lines.is_empty() && v.drafts.iter().all(Option::is_none) {
                     ui.add_space(((ui.available_height() - 90.) * 0.42).max(0.));
                     ui.vertical_centered(|ui| {
                         waveform(ui, 32., MUTED);
@@ -401,23 +401,10 @@ impl App {
                     });
                 }
                 ui.add_space(2.);
-                let mut start = 0;
-                while start < v.lines.len() {
-                    let mut end = start + 1;
-                    while end < v.lines.len() {
-                        let previous = &v.lines[end - 1];
-                        if !previous.continues_sentence_with(&v.lines[end])
-                            || previous.questions() > 0
-                            || !previous.hits.is_empty()
-                            || !previous.fact.is_empty()
-                        {
-                            break;
-                        }
-                        end += 1;
-                    }
-                    let heading = start == 0 || !v.lines[start - 1].same_speaker(&v.lines[start]);
-                    let lines = &v.lines[start..end];
-                    start = end;
+                let mut previous: Option<&Line> = None;
+                for lines in v.lines.chunk_by(Line::continues_sentence_with) {
+                    let heading = previous.is_none_or(|p| !p.same_speaker(&lines[0]));
+                    previous = lines.last();
                     let first = &lines[0];
                     let line = &lines[lines.len() - 1];
                     let top = ui.cursor().top();
@@ -440,33 +427,27 @@ impl App {
                         .avatars
                         .entry(line.name.clone())
                         .or_insert_with(|| avatar(ui.ctx(), &line.name));
-                    let reply = if line.questions() > 0 {
-                        v.questions
-                            .iter()
-                            .find(|q| q.line == Some(line.id))
-                            .and_then(|q| {
-                                if let Reply::Suggested(answer) = &q.reply {
-                                    Some(answer.as_str())
-                                } else {
-                                    None
-                                }
-                            })
-                    } else {
-                        None
-                    };
                     if turn(
                         ui,
                         lines,
                         heading,
                         v.color(&line.name),
                         photo.as_ref(),
-                        reply,
+                        &v.questions,
                     ) {
                         selected = Some(line.name.clone());
                     }
                     ui.add_space(6.);
                     v.heights
                         .insert(line.id, (first.id, heading, ui.cursor().top() - top));
+                }
+                for (speaker, text) in v.drafts.iter().flatten() {
+                    ui.label(
+                        RichText::new(format!("{speaker} · Draft"))
+                            .color(MUTED)
+                            .size(13.),
+                    );
+                    ui.label(RichText::new(text).italics().color(MUTED).size(16.));
                 }
                 if v.transcribing && !v.lines.is_empty() {
                     ui.colored_label(MUTED, "Transcribing…");

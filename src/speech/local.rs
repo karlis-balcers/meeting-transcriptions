@@ -248,7 +248,12 @@ mod tests {
                 },
             )
             .unwrap();
-            let languages = model.capabilities().unwrap().languages;
+            let caps = model.capabilities().unwrap();
+            println!(
+                "{} native streaming: {}",
+                spec.name, caps.supports_streaming
+            );
+            let languages = caps.languages;
             let actual: BTreeSet<_> = languages.iter().map(String::as_str).collect();
             let mut expected: BTreeSet<_> = PARAKEET_LANGUAGES.split_whitespace().collect();
             if spec == WHISPER {

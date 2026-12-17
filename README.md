@@ -61,7 +61,7 @@ The app opens at 460 × 440 and resizes down to 340 × 210. Minimize it normally
 
 | Control | Effect |
 | --- | --- |
-| **Transcript** | Groups consecutive speech under one speaker name and joins nearby fragments when the previous one has no sentence ending. Scroll up to read earlier speech and scroll back to the bottom to resume following. The copy icon and saved transcript use the same speaker grouping. |
+| **Transcript** | Joins unfinished phrases from the same speaker and audio source across gaps of up to 1.5 seconds. Punctuation and longer pauses start a new line. The copy icon and saved transcript use the same grouping. Scroll up to read earlier speech and return to the bottom to follow along. |
 | **Questions** or **Cmd+K** on Mac, **Ctrl+K** on Windows | Review spoken questions or type your own and press Enter. Click a speaker timestamp to jump to the transcript. Escape returns to the transcript. |
 | **Details** | Check audio levels, device names, echo cancellation and live checks. Click a speaker here or in the transcript to rename them. |
 | **Microphone icon** | Mutes or unmutes your mic for transcription only. Your conference app is unaffected. |
@@ -70,9 +70,11 @@ The app opens at 460 × 440 and resizes down to 340 × 210. Minimize it normally
 | **Stop** | Ends capture. **Statistics** replaces **Details**. Review talk time, pace and questions. Select a speaker for turns, topics and interruptions. |
 | **… → Open folder** | Opens your transcript folder, normally Documents → Meeting Transcriptions. |
 
-The app checks each source every 20 ms. By default, a **0.75-second pause** sends the speech so far for transcription. A brief click during a pause is ignored. If Windows stops delivering playback audio, the app counts any quiet audio already received toward the pause. **Transcribing…** appears while the speech engine works. Continuous speech is split at 12 seconds by default. **Split now** and a Teams speaker change can also end a segment early.
+The app checks each source every 20 ms. By default, a **0.75-second pause** sends the speech so far for transcription. A brief click during a pause is ignored. If Windows stops delivering playback audio, the app counts any quiet audio already received toward the pause. **Transcribing…** appears while the speech engine works. Continuous speech is split at 12 seconds by default. In the last second before that limit, a brief pause can end the clip to avoid cutting a word. **Split now** and a Teams speaker change can also end a segment early.
 
-On Windows the app checks Teams compact view and the speaker highlights on visible tiles in the full meeting window. When it confirms a new named speaker, it moves the playback audio boundary back one second to allow for Teams' highlight delay. This adds about one second before Teams system audio reaches transcription. Switching to **Remote** keeps the preceding audio with the last known speaker.
+For an earlier preview, enable **Settings → Transcription → On device → Show live drafts while speaking**. The app transcribes the growing clip locally about once a second when the model is free. The italic draft can change as more speech arrives. Only final text is saved, copied, counted or used for questions and live checks. Drafts use extra CPU and are off by default. Server transcription continues to send complete clips only.
+
+On Windows the app watches Teams compact view and the speaker highlights on visible tiles in the full meeting window. It buffers roughly 1.5 seconds of playback. Once a new name is confirmed, the app counts back one second from the **first highlight** and looks for a pause within 320 ms of that point. With no nearby pause, it uses the one-second estimate. Losing the highlight keeps earlier speech with the last known speaker. Overlapping voices, missing highlights and unusual delays can still cause mistakes.
 
 Each meeting writes a Markdown transcript, a separate `-stats.json` file and updates `speaker-profiles.json`. Meetings started in the same second have distinct filenames. Raw audio stays in memory. Start a **New recording** while an earlier meeting finishes saving if needed.
 
@@ -148,7 +150,7 @@ cargo test --locked
 
 Unit tests use synthetic samples, temporary folders and a loopback HTTP server. UI tests cover the minimum window, keyboard input, jumping to a transcript quote and delayed answers. The reset test holds an earlier request open, checks that the new meeting starts and verifies that muted speech and delayed results cannot leak into it.
 
-After building the macOS package, run `cargo test --release --locked -- --ignored --nocapture` to check the language list against both model files and to reproduce the speaker-bleed case with two synthesized voices, simulated room reflections and the bundled model. This test uses macOS speech synthesis and reads no microphone input.
+After building the macOS package, run `cargo test --release --locked -- --ignored --nocapture` to check both models' language lists, echo cancellation, live drafts and saved turns after simulated Teams speaker changes. These tests use macOS speech synthesis and read no microphone input.
 
 ### Create an offline package
 
@@ -160,4 +162,4 @@ Every push to `main`, including a merged pull request, runs checks and builds bo
 
 The first Rust release starts at `v3.0.0`. The next release increments the highest stable tag's patch number, for example `v3.0.1`. To start a new minor or major series, raise the package version in `Cargo.toml` and update `Cargo.lock` together. The workflow stamps the version into its build copies of the Rust package and macOS bundle. Check the version at the bottom of **Settings**. Pushing an explicit stable `vMAJOR.MINOR.PATCH` tag also runs the release workflow.
 
-For hardware testing, check real microphone and playback permissions on each OS, then mute, split, reset during speech, stop, and check both saved transcripts. Verify Teams compact-view naming on Windows.
+For hardware testing, check real microphone and playback permissions on each OS, then mute, split, reset during speech, stop, and check both saved transcripts. In both Teams compact view and the full Windows meeting window, have two participants alternate short phrases with and without a pause. Check the first and last words of each turn in the live transcript, clipboard and Markdown.

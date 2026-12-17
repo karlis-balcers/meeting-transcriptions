@@ -1,7 +1,10 @@
 //! Best-effort Teams speaker detection. COM stays on its own thread.
+#[cfg(windows)]
 use crate::audio::Input;
+#[cfg(windows)]
 use crossbeam_channel::{Receiver, Sender};
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::*,
@@ -11,10 +14,11 @@ use windows::Win32::{
 
 const HIGHLIGHT_GRACE: Duration = Duration::from_secs(1);
 const NAMED_CONFIRMATION: Duration = Duration::from_millis(300);
+#[cfg(windows)]
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 #[derive(Default)]
-struct SpeakerTracker {
+pub(crate) struct SpeakerTracker {
     // Each group contains highlights first seen in the same poll.
     highlights: Vec<Vec<(String, Instant)>>,
     confirmed: String,
@@ -22,7 +26,9 @@ struct SpeakerTracker {
 }
 
 impl SpeakerTracker {
-    fn update(&mut self, names: &[String], now: Instant) -> &str {
+    // While confirming a name, keep playback buffered from the first sighting.
+    // The confirming poll must use that same time, even if UI Automation is slow.
+    pub fn update(&mut self, names: &[String], now: Instant) -> (&str, Instant) {
         for group in &mut self.highlights {
             group.retain_mut(|(name, seen)| {
                 if names.contains(name) {
@@ -69,9 +75,13 @@ impl SpeakerTracker {
         } else {
             NAMED_CONFIRMATION
         };
+        let mut at = now;
         match &mut self.pending {
             _ if candidate == self.confirmed => self.pending = None,
             Some((name, since, samples)) if name == candidate => {
+                if !name.is_empty() {
+                    at = *since;
+                }
                 *samples += 1;
                 if *samples >= 3 && now.duration_since(*since) >= confirmation {
                     self.confirmed.clone_from(name);
@@ -80,10 +90,11 @@ impl SpeakerTracker {
             }
             _ => self.pending = Some((candidate.to_owned(), now, 1)),
         }
-        &self.confirmed
+        (&self.confirmed, at)
     }
 }
 
+#[cfg(windows)]
 pub fn watch(tx: Sender<Input>, stop: Receiver<()>, pattern: String) {
     std::thread::spawn(move || {
         // SAFETY: this new thread owns the COM apartment and drops all UIA
@@ -95,7 +106,7 @@ pub fn watch(tx: Sender<Input>, stop: Receiver<()>, pattern: String) {
             if let Ok(api) =
                 CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
             {
-                let mut last = (String::new(), String::new(), false);
+                let mut was_in_meeting = false;
                 let mut window = HWND::default();
                 let mut title = String::new();
                 let mut last_seen = None::<Instant>;
@@ -120,26 +131,26 @@ pub fn watch(tx: Sender<Input>, stop: Receiver<()>, pattern: String) {
                         }
                     }
                     let in_meeting = last_seen.is_some_and(|seen| at - seen < HIGHLIGHT_GRACE);
-                    if !in_meeting && last.2 {
+                    if !in_meeting && was_in_meeting {
                         window = HWND::default();
                         speakers = SpeakerTracker::default();
                     }
-                    let name = speakers.update(&names, at);
-                    let current = (name.to_owned(), title.clone(), in_meeting);
-                    if current != last {
-                        last = current.clone();
-                        if tx
+                    let (name, at) = speakers.update(&names, at);
+                    // Even an unchanged poll tells capture how far it can
+                    // safely advance without consuming the next speaker.
+                    if (in_meeting || was_in_meeting)
+                        && tx
                             .send(Input::Speaker {
-                                name: current.0,
-                                title: current.1,
+                                name: name.to_owned(),
+                                title: title.clone(),
                                 in_meeting,
                                 at,
                             })
                             .is_err()
-                        {
-                            break;
-                        }
+                    {
+                        break;
                     }
+                    was_in_meeting = in_meeting;
                 }
             }
             CoUninitialize();
@@ -147,6 +158,7 @@ pub fn watch(tx: Sender<Input>, stop: Receiver<()>, pattern: String) {
     });
 }
 
+#[cfg(windows)]
 fn read(api: &IUIAutomation, prefix: &str) -> windows::core::Result<(HWND, String, Vec<String>)> {
     // SAFETY: called only by watch in its initialized COM apartment.
     unsafe {
@@ -258,6 +270,7 @@ fn read(api: &IUIAutomation, prefix: &str) -> windows::core::Result<(HWND, Strin
     }
 }
 
+#[cfg(windows)]
 fn has_speaker_border(hwnd: HWND, rect: RECT) -> bool {
     let width = rect.right.saturating_sub(rect.left);
     let height = rect.bottom.saturating_sub(rect.top);
@@ -310,6 +323,7 @@ fn has_speaker_border(hwnd: HWND, rect: RECT) -> bool {
     }
 }
 
+#[cfg(windows)]
 fn border_edge_matches(memory: HDC, hwnd: HWND, rect: RECT, edge: usize) -> bool {
     let width = rect.right - rect.left;
     let height = rect.bottom - rect.top;
