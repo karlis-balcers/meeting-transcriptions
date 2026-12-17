@@ -89,11 +89,13 @@ fn npm_binary(package: &Path) -> Option<PathBuf> {
         package.to_owned(),
     ]
     .into_iter()
-    .map(|p| {
-        p.join("vendor")
-            .join(triple)
-            .join("codex")
-            .join(format!("codex{}", env::consts::EXE_SUFFIX))
+    .flat_map(|p| {
+        let vendor = p.join("vendor").join(triple);
+        ["bin", "codex"].map(|folder| {
+            vendor
+                .join(folder)
+                .join(format!("codex{}", env::consts::EXE_SUFFIX))
+        })
     })
     .find(|path| path.is_file())
 }
@@ -390,9 +392,12 @@ mod tests {
         let path = dir.path();
         std::fs::write(path.join("codex.cmd"), "").unwrap();
         assert!(executable(path).is_none());
-        let binary = path.join("node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/codex/codex.exe");
-        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
-        std::fs::write(&binary, "").unwrap();
-        assert_eq!(executable(path), Some(binary));
+        let vendor = path.join("node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc");
+        for folder in ["codex", "bin"] {
+            let binary = vendor.join(folder).join("codex.exe");
+            std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+            std::fs::write(&binary, "").unwrap();
+            assert_eq!(executable(path), Some(binary));
+        }
     }
 }

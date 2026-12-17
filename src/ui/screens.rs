@@ -2,19 +2,51 @@ use super::{components::*, *};
 use egui::{Key, ScrollArea};
 
 impl App {
+    pub(super) fn quit(&mut self, ctx: &Context) {
+        self.shutdown = Shutdown::Quit;
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    pub(super) fn confirm_quit(&mut self, ctx: &Context) {
+        let dialog = egui::Modal::new(egui::Id::new("confirm quit")).show(ctx, |ui| {
+            ui.set_max_width(300.);
+            ui.heading("Quit Meeting Transcriptions?");
+            ui.label("Finish and quit stops recording and saves the remaining transcription.");
+            ui.label(
+                "Quit now discards unfinished transcription. Saved text stays in your transcript.",
+            );
+            ui.add_space(8.);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Keep open").clicked() {
+                    self.shutdown = Shutdown::Idle;
+                }
+                if ui.button("Finish and quit").clicked() {
+                    self.shutdown = Shutdown::Finish;
+                    ctx.request_repaint();
+                }
+                if ui.button("Quit now").clicked() {
+                    self.quit(ctx);
+                }
+            });
+        });
+        if self.shutdown == Shutdown::Confirm && dialog.should_close() {
+            self.shutdown = Shutdown::Idle;
+        }
+    }
+
     pub(super) fn draw(&mut self, ctx: &Context) {
-        if ctx.input(|i| i.viewport().minimized == Some(true)) && !self.closing {
+        if ctx.input(|i| i.viewport().minimized == Some(true)) && self.shutdown == Shutdown::Idle {
             return;
         }
         let options = self.draft.is_some() || self.profiles.is_some() || self.audio_open;
         let meeting = self.view.path.is_some();
         let recording = self.commands.is_some();
-        if options && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if options && self.shutdown == Shutdown::Idle && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.close_options();
             ctx.request_repaint();
             return;
         }
-        if !options && !self.closing && meeting {
+        if !options && self.shutdown == Shutdown::Idle && meeting {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::K)) {
                 self.view.tab = Tab::Questions;
                 self.view.focus_input = true;
@@ -30,14 +62,17 @@ impl App {
                 self.send(Input::Split);
             }
         }
-        if !self.error.is_empty() || self.closing {
+        if !self.error.is_empty() || self.shutdown == Shutdown::Finish {
             egui::TopBottomPanel::bottom("status")
                 .frame(Frame::new().fill(PANEL).inner_margin(10))
                 .show(ctx, |ui| {
-                    if self.closing {
+                    if self.shutdown == Shutdown::Finish {
                         ui.horizontal(|ui| {
                             if ui.button("Keep open").clicked() {
-                                self.closing = false;
+                                self.shutdown = Shutdown::Idle;
+                            }
+                            if ui.button("Quit now").clicked() {
+                                self.quit(ctx);
                             }
                             ui.label("Finishing before closing…");
                         });
@@ -61,7 +96,7 @@ impl App {
                     .inner_margin(Margin::symmetric(pad, 10)),
             )
             .show(ctx, |ui| {
-                if self.closing {
+                if self.shutdown != Shutdown::Idle {
                     ui.disable();
                 }
                 if options {

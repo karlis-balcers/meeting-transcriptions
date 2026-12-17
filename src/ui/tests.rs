@@ -43,6 +43,93 @@ fn demo_repeated_reset_drops_stale_lines_and_drains_on_stop() {
     );
 }
 
+#[test]
+fn closing_offers_to_keep_recording_drain_or_quit_with_work_pending() {
+    use eframe::App as _;
+    use egui::{Event as UiEvent, ViewportEvent, ViewportId};
+
+    let ctx = Context::default();
+    configure(&ctx);
+    let mut app = App::new(true, None);
+    wait(&mut app, |a| !a.view.lines.is_empty());
+    let draw = |app: &mut App, events, close_requested| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(340., 210.),
+            )),
+            events,
+            ..Default::default()
+        };
+        if close_requested {
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .events
+                .push(ViewportEvent::Close);
+        }
+        ctx.run(input, |ctx| {
+            app.update(ctx, &mut eframe::Frame::_new_kittest())
+        })
+    };
+    let click = |app: &mut App, label: &str| {
+        let output = draw(app, vec![], false);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    let rect = t.visual_bounding_rect();
+                    assert!(s.clip_rect.contains_rect(rect), "{label} is clipped");
+                    Some(rect.center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing {label}"));
+        let button = |pressed| UiEvent::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        draw(
+            app,
+            vec![UiEvent::PointerMoved(pos), button(true), button(false)],
+            false,
+        )
+    };
+    let has_command = |output: &egui::FullOutput, command| {
+        output.viewport_output[&ViewportId::ROOT]
+            .commands
+            .contains(&command)
+    };
+
+    let output = draw(&mut app, vec![], true);
+    assert!(has_command(&output, ViewportCommand::CancelClose));
+    assert!(app.commands.is_some());
+    click(&mut app, "Keep open");
+    assert!(app.shutdown == Shutdown::Idle && app.commands.is_some());
+
+    draw(&mut app, vec![], true);
+    click(&mut app, "Finish and quit");
+    assert!(app.shutdown == Shutdown::Finish);
+    draw(&mut app, vec![], false);
+    assert!(app.commands.is_none());
+    wait(&mut app, |a| a.saving.is_empty());
+    let output = draw(&mut app, vec![], false);
+    assert!(has_command(&output, ViewportCommand::Close));
+
+    app.shutdown = Shutdown::Idle;
+    app.saving.insert(app.view.id);
+    draw(&mut app, vec![], true);
+    let output = click(&mut app, "Quit now");
+    assert!(has_command(&output, ViewportCommand::Close));
+    assert!(app.saving.contains(&app.view.id));
+    let output = draw(&mut app, vec![], true);
+    assert!(!has_command(&output, ViewportCommand::CancelClose));
+}
+
 fn render(app: &mut App, ctx: &Context, events: Vec<egui::Event>) -> Vec<String> {
     let area = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(340., 210.));
     let out = ctx.run(
