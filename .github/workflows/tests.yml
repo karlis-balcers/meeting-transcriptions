@@ -23,11 +23,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Configure libclang and check PowerShell syntax
+      - name: Check PowerShell syntax
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> $env:GITHUB_ENV
           foreach ($script in @('packaging/windows.ps1', 'install.ps1')) {
             [void][scriptblock]::Create((Get-Content -Raw $script))
           }

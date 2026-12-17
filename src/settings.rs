@@ -182,9 +182,7 @@ impl Settings {
         );
         if let Some(language) = self.language() {
             ensure!(
-                language.len() <= 3
-                    && language.chars().all(|c| c.is_ascii_lowercase())
-                    && whisper_rs::get_lang_id(language).is_some(),
+                crate::speech::known_language(language) || (!self.local() && language == "yue"),
                 "Use auto or a language code such as en or lv."
             );
         }

@@ -15,6 +15,7 @@ on:
       - Cargo.lock
       - src/main.rs
       - src/speech.rs
+      - src/speech/**
 
 permissions:
   contents: read
@@ -69,16 +70,17 @@ jobs:
       - name: Stamp macOS version
         if: runner.os == 'macOS'
         run: python3 packaging/version.py stamp "$RELEASE_TAG"
-      - name: Stamp Windows version and configure libclang
+      - name: Stamp Windows version
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> $env:GITHUB_ENV
           python packaging/version.py stamp $env:RELEASE_TAG
       - run: cargo test --locked --release
       - name: Package macOS and run offline inference
         if: runner.os == 'macOS'
-        run: ./packaging/macos.sh
+        run: |
+          ./packaging/macos.sh
+          cargo test --release --locked packaged_languages_match_settings -- --ignored
       - name: Package Windows and run offline inference
         if: runner.os == 'Windows'
         shell: pwsh

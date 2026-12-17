@@ -314,3 +314,34 @@ fn minimized_demo_keeps_saving_and_limits_meter_events() {
     app.stop();
     wait(&mut app, |a| a.saving.is_empty());
 }
+
+#[test]
+fn setup_names_the_local_model_and_ignores_stale_loads() {
+    let ctx = Context::default();
+    configure(&ctx);
+    let mut app = App::new(true, None);
+    wait(&mut app, |a| !a.view.lines.is_empty());
+    app.stop();
+    wait(&mut app, |a| a.saving.is_empty());
+    app.view = View::default();
+    for (language, name) in [("lv", "Parakeet Ultra"), ("ja", "Whisper Base")] {
+        app.settings.languages = language.into();
+        let labels = render(&mut app, &ctx, vec![]);
+        assert!(
+            labels.iter().any(|label| label.contains(name)),
+            "{labels:?}"
+        );
+        assert!(!app.ready());
+    }
+    app.settings.transcribe_api = "openai".into();
+    app.loading = true;
+    app.background
+        .0
+        .send(Background::Model(
+            speech::PARAKEET,
+            Err(anyhow::anyhow!("stale")),
+        ))
+        .unwrap();
+    app.process();
+    assert!(app.ready() && app.error.is_empty() && !app.loading);
+}

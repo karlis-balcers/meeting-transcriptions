@@ -21,7 +21,7 @@ try {
     }
     $stage = Join-Path $work 'app'
     Expand-Archive $zip -DestinationPath $stage
-    foreach ($file in @('MeetingTranscriptions.exe','ggml-base.bin')) {
+    foreach ($file in @('MeetingTranscriptions.exe','parakeet-ultra-Q8_0.gguf','ggml-base.bin')) {
         if (-not (Test-Path "$stage\$file" -PathType Leaf)) { throw "Missing $file" }
     }
     if (Get-Process MeetingTranscriptions -ErrorAction SilentlyContinue) {

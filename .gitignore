@@ -17,6 +17,7 @@ speaker-profiles.json
 .profiles.lock
 settings-rust.json
 ggml-*.bin
+parakeet-ultra-*.gguf
 teams_controls*.txt
 context.md
 

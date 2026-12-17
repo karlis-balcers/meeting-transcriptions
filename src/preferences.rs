@@ -320,11 +320,17 @@ pub fn show(ui: &mut Ui, s: &mut Settings, providers: &mut Providers) {
             .color(ACCENT),
     );
     ui.horizontal(|ui| {
-        ui.selectable_value(&mut s.transcribe_api, "local".into(), "Local Whisper");
+        ui.selectable_value(&mut s.transcribe_api, "local".into(), "On device");
         ui.selectable_value(&mut s.transcribe_api, "openai".into(), "OpenAI compatible");
     });
-    if s.local() {
-        ui.label("Multilingual Whisper Base runs on this computer. No key required.");
+    if let Some(model) = s.local_model() {
+        if model == crate::speech::PARAKEET {
+            ui.label("Parakeet Ultra automatically detects 25 European languages, including English and Latvian. For other languages, enter a code above to use Whisper Base.");
+        } else {
+            ui.label(
+                "Whisper Base runs offline for the selected language. Use auto for Parakeet Ultra.",
+            );
+        }
     } else {
         ui.colored_label(
             egui::Color32::LIGHT_YELLOW,

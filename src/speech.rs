@@ -1,96 +1,26 @@
-use crate::settings::{Settings, home};
+mod local;
+pub use local::{LocalModel, PARAKEET, WHISPER, known_language};
+
+use crate::settings::Settings;
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
 use reqwest::blocking::{Client, multipart};
-use sha2::{Digest, Sha256};
 use std::{
-    fs,
-    io::{Cursor, Read, Write},
-    path::{Path, PathBuf},
+    io::Cursor,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperState};
+use transcribe_cpp::Session;
 
 pub const RATE: usize = 16000;
-pub const MODEL: &str = "ggml-base.bin";
-const URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin";
-const SIZE: u64 = 147951465;
-const HASH: &str = "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe";
-
-pub fn model_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(bin) = exe.parent()
-    {
-        let path = if cfg!(target_os = "macos") {
-            bin.join("../Resources").join(MODEL)
-        } else {
-            bin.join(MODEL)
-        };
-        if path.is_file() {
-            return path;
-        }
-    }
-    home().join(MODEL)
-}
-
-fn verify(hash: Sha256, bytes: u64) -> Result<()> {
-    ensure!(
-        bytes == SIZE && format!("{:x}", hash.finalize()) == HASH,
-        "Speech model is incomplete or damaged. Reinstall the app or download the model again."
-    );
-    Ok(())
-}
-
-pub fn download(path: &Path, mut progress: impl FnMut(u64)) -> Result<()> {
-    let dir = path.parent().context("No model folder")?;
-    fs::create_dir_all(dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    let mut response = Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(900))
-        .build()?
-        .get(URL)
-        .send()?
-        .error_for_status()?;
-    let mut buf = vec![0; 128 * 1024];
-    let mut bytes = 0;
-    let mut hash = Sha256::new();
-    loop {
-        let n = response.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        bytes += n as u64;
-        ensure!(bytes <= SIZE, "Unexpected speech model size.");
-        hash.update(&buf[..n]);
-        tmp.write_all(&buf[..n])?;
-        progress(bytes * 100 / SIZE);
-    }
-    verify(hash, bytes)?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(())
-}
 
 #[derive(Clone)]
 pub enum Speech {
-    Local(Arc<Mutex<WhisperState>>),
+    Local(LocalModel, Arc<Mutex<Session>>),
     Server(Client),
 }
 
 impl Speech {
-    pub fn load(path: &Path) -> Result<Self> {
-        ensure!(
-            fs::metadata(path)?.len() == SIZE,
-            "Unexpected model size. Reinstall the speech model."
-        );
-        let bytes = fs::read(path)?;
-        verify(Sha256::new().chain_update(&bytes), bytes.len() as u64)?;
-        // Loading from memory also works for Windows users with non-ASCII home paths.
-        let ctx = WhisperContext::new_from_buffer_with_params(&bytes, Default::default())?;
-        Ok(Self::Local(Arc::new(Mutex::new(ctx.create_state()?))))
-    }
-
     pub fn server(s: &Settings) -> Result<Self> {
         ensure!(
             !s.transcribe_model.trim().is_empty(),
@@ -107,32 +37,12 @@ impl Speech {
 
     pub fn recognize(&self, samples: &[f32], s: &Settings) -> Result<String> {
         match self {
-            Self::Local(state) => {
-                let mut state = state
+            Self::Local(model, session) => {
+                let mut session = session
                     .lock()
                     .map_err(|_| anyhow::anyhow!("Speech engine failed"))?;
-                let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-                params.set_print_progress(false);
-                params.set_print_realtime(false);
-                params.set_print_special(false);
-                params.set_print_timestamps(false);
-                params.set_no_context(true);
-                params.set_no_timestamps(true);
-                params.set_language(s.language());
-                params.set_temperature_inc(0.);
-                params.set_n_threads(
-                    std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 6)) as i32,
-                );
-                if !s.keywords.is_empty() {
-                    params.set_initial_prompt(&s.keywords);
-                }
-                state.full(params, samples)?;
-                Ok(state
-                    .as_iter()
-                    .map(|seg| seg.to_string())
-                    .collect::<String>()
-                    .trim()
-                    .to_owned())
+                let result = session.run(samples, &model.options(s))?;
+                Ok(result.text.trim().to_owned())
             }
             Self::Server(http) => upload(http, samples, s),
         }
@@ -308,11 +218,10 @@ mod tests {
         assert!(f.accepts(&s, "Labrīt visiem"));
     }
     #[test]
-    fn key_scope_and_model_integrity() {
+    fn key_scope() {
         assert!(api_key("https://other.invalid", "OPENAI_API_KEY").is_err());
         assert!(api_key("http://remote.invalid", "").is_err());
         assert!(api_key("http://127.0.0.1:8000/v1", "").unwrap().is_none());
-        assert!(verify(Sha256::new(), SIZE).is_err());
     }
     #[test]
     fn mono_wav_in_memory() {

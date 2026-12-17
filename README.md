@@ -1,14 +1,14 @@
 # Meeting Transcriptions
 
-A Rust desktop app for live meeting transcripts. Record your microphone, the sound playing through your speakers or headphones, or both. The default engine runs multilingual Whisper Base on your computer.
+A Rust desktop app for live meeting transcripts. Record your microphone, the sound playing through your speakers or headphones, or both. [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) transcribes on your CPU by default. It runs offline without a dedicated GPU, Python or an API key.
 
 ## Install a prebuilt app
 
-Download your ZIP and [SHA256SUMS](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest/download/SHA256SUMS) from the **same [latest release](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest)**. Choose a release marked **v3.0.0 or later**. The ZIP includes the speech model and runs offline. The **Source code** archives are for developers.
+Download your ZIP and [SHA256SUMS](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest/download/SHA256SUMS) from the **same [latest release](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest)**. Choose a release marked **v3.0.0 or later**. Current packages include both offline speech models. The **Source code** archives are for developers.
 
 | Platform | Download | After verification |
 | --- | --- | --- |
-| Windows 10/11 x64 | [Windows ZIP](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest/download/MeetingTranscriptions-windows-x64.zip) | Right-click the ZIP, choose **Extract All**, then open `MeetingTranscriptions.exe`. Keep `ggml-base.bin` beside it. |
+| Windows 10/11 x64 | [Windows ZIP](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest/download/MeetingTranscriptions-windows-x64.zip) | Right-click the ZIP, choose **Extract All**, then open `MeetingTranscriptions.exe`. Keep `parakeet-ultra-Q8_0.gguf` and `ggml-base.bin` beside it. |
 | macOS 14.6+ on Apple Silicon | [Mac ZIP](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest/download/MeetingTranscriptions-macos-arm64.zip) | Unzip and drag `MeetingTranscriptions.app` to **Applications**, then open it. |
 
 ### Verify the download
@@ -46,6 +46,14 @@ Leave both sources on for a call, or click **Microphone + system audio** to chan
 **Try a demo without audio** uses scripted text in a temporary folder and leaves your real profiles alone.
 
 ![Compact transcript in demo mode with four turns and two detected questions](docs/screenshot.png)
+
+### Choose a transcription language
+
+Leave **Settings → Transcription → On device** selected. The audio panel shows which model is active. Only that model loads into memory.
+
+- **Parakeet Ultra** detects the spoken language automatically. Use `auto` for English, Latvian and the other [supported European languages](https://huggingface.co/handy-computer/parakeet-ultra-gguf). Entering a supported code like `lv` also selects Ultra and still allows language detection.
+- **Whisper Base** handles other supported languages offline. Enter the language code in **Language**, for example `ja` for Japanese. Switch back to `auto` for Ultra.
+- Under **Names & keywords**, separate names or phrases with commas or semicolons to help Ultra recognize them.
 
 ### During a meeting
 
@@ -107,19 +115,19 @@ The filter uses [Sonora’s Rust implementation of WebRTC AEC3](https://docs.rs/
 - **macOS** uses a Core Audio tap. In System Settings → Privacy & Security, check Microphone and Screen & System Audio Recording. If the playback device also presents a mic on the same Core Audio device, choose a separate playback endpoint. The app rejects ambiguous devices to avoid recording the mic twice.
 - **Windows** uses WASAPI loopback. Enable microphone access for desktop apps and select the playback device your call actually uses.
 - If a device disappears, stop, open **… → Audio sources → Refresh** and choose **System default** or another device. For a quick mic test, turn off **System audio**.
-- If text appears only after long stretches of speech, watch the meters in **Details**. If room noise keeps the meter above the white marker during pauses, raise **Noise threshold** under **Settings → Speech detection & filtering**. Lower it if quiet speech is missed. Set **Pause** to 1 or 2 seconds if you prefer longer pauses between turns. If **Transcribing…** takes a long time, try setting **Language** to a known language such as `en` or `lv` to skip automatic detection.
-- A source build without a bundled model offers **Download speech model**. This retrieves one pinned [multilingual Whisper Base model](https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin) of about 148 MB. The app verifies SHA-256 before using it. Subsequent launches work offline.
+- If text appears only after long stretches of speech, watch the meters in **Details**. If room noise keeps the meter above the white marker during pauses, raise **Noise threshold** under **Settings → Speech detection & filtering**. Lower it if quiet speech is missed. Set **Pause** to 1 or 2 seconds if you prefer longer pauses between turns.
+- A source build without a bundled model offers to download the selected model. The app verifies the pinned SHA-256 before loading [Parakeet Ultra Q8](https://huggingface.co/handy-computer/parakeet-ultra-gguf/tree/a1539be1b849ea7463b88343e5277b373d0c4ea9) (740 MB) or [Whisper Base](https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin) (148 MB). Subsequent launches work offline.
 
 ## Settings and migration
 
-The app reads the previous `settings.json` when `settings-rust.json` is absent. It keeps compatible names, language, folder, filters, server and insight settings. The previous file is untouched. Check devices again after upgrading. Automatic recording is off on migration. A comma-separated legacy language list uses the first language. Set `auto` for language detection or a language code such as `lv` or `en` for short lines.
+The app reads the previous `settings.json` when `settings-rust.json` is absent. It keeps compatible names, language, folder, filters, server and insight settings. The previous file is untouched. Check devices again after upgrading. Automatic recording is off on migration. A comma-separated legacy language list uses the first language. Existing local configurations using `auto`, `en` or `lv` now use Parakeet Ultra. Existing OpenAI-compatible transcription settings stay on the selected server.
 
 | Platform | Settings folder |
 | --- | --- |
 | macOS | `~/Library/Application Support/MeetingTranscriptions/` |
 | Windows | `%APPDATA%\MeetingTranscriptions\` |
 
-- Local Whisper replaces the managed Parakeet/PyTorch runtime. The app uses [whisper-rs](https://docs.rs/whisper-rs/) with statically linked whisper.cpp on CPU. Existing Parakeet environments, older profile pictures and pasted keys are left in place. Set pictures again under **… → Speaker profiles**. Old Python `.env` files are no longer imported.
+- The app uses [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) through its Rust bindings for both local models. Existing Parakeet environments, older profile pictures and pasted keys are left in place. Set pictures again under **… → Speaker profiles**. Old Python `.env` files are no longer imported.
 - Choose **OpenAI compatible** only if you intend to send audio to the configured endpoint. Enter the base URL including `/v1`, model and the name of a key environment variable. An empty URL selects OpenAI and requires a key. Custom hosts use a dedicated variable, or an empty variable for an unauthenticated local server. The app never copies a pasted API key.
 - **Live checks** can estimate mood, flag possible factual issues and answer custom yes/no questions. Both live checks and AI answers send transcript text and context to the selected provider. They are off by default on fresh installs. Treat model suggestions as unverified.
 
@@ -127,8 +135,8 @@ The app reads the previous `settings.json` when `settings-rust.json` is absent. 
 
 Packaged users can skip this section. Developers need current stable [Rust](https://rustup.rs/) and CMake. Cargo resolves Rust dependencies from `Cargo.lock`.
 
-- macOS needs Xcode Command Line Tools (including libclang). Install CMake with `brew install cmake`. Run `./run.sh`.
-- Windows needs Visual Studio Build Tools with **Desktop development with C++**, the Windows SDK, CMake and LLVM with libclang. Run `run_win.bat`. Set `LIBCLANG_PATH` to the LLVM bin directory if it is outside the standard location.
+- macOS needs Xcode Command Line Tools. Install CMake with `brew install cmake`. Run `./run.sh`.
+- Windows needs Visual Studio Build Tools with **Desktop development with C++**, the Windows SDK and CMake. Run `run_win.bat`.
 
 The launchers prefer a local packaged app when available. Run `cargo run --release --locked` to build directly. For a no-device UI demo use `cargo run --release --locked -- --demo`.
 
@@ -140,11 +148,11 @@ cargo test --locked
 
 Unit tests use synthetic samples, temporary folders and a loopback HTTP server. UI tests cover the minimum window, keyboard input, jumping to a transcript quote and delayed answers. The reset test holds an earlier request open, checks that the new meeting starts and verifies that muted speech and delayed results cannot leak into it.
 
-After building the macOS package, run `cargo test --release --locked speech_overlap -- --ignored --nocapture` to reproduce the speaker-bleed case with two synthesized voices, simulated room reflections and the bundled model. This test uses macOS speech synthesis and reads no microphone input.
+After building the macOS package, run `cargo test --release --locked -- --ignored --nocapture` to check the language list against both model files and to reproduce the speaker-bleed case with two synthesized voices, simulated room reflections and the bundled model. This test uses macOS speech synthesis and reads no microphone input.
 
 ### Create an offline package
 
-Run `./packaging/macos.sh` or `.\packaging\windows.ps1` on the target OS. Both build a release, verify the model, exercise local inference and create a ZIP in `dist/`. The optional `install.sh` and `install.ps1` scripts use a local ZIP if present, otherwise the latest checksummed release. They preserve the previous installation and refuse to interrupt a running meeting.
+Run `./packaging/macos.sh` or `.\packaging\windows.ps1` on the target OS. Both build a release, verify both models, exercise offline inference with each and create a ZIP in `dist/`. The optional `install.sh` and `install.ps1` scripts use a local ZIP if present, otherwise the latest checksummed release. They preserve the previous installation and refuse to interrupt a running meeting.
 
 ### Automatic releases
 
