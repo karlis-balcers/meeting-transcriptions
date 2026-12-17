@@ -144,13 +144,8 @@ pub(super) fn nav(ui: &mut Ui, view: &mut View, active: bool) {
         });
     });
     if copy {
-        ui.ctx().copy_text(
-            view.lines
-                .iter()
-                .map(Line::format)
-                .collect::<Vec<_>>()
-                .join("\n\n"),
-        );
+        ui.ctx()
+            .copy_text(crate::store::transcript_text(&view.lines, "\n"));
     }
 }
 
@@ -189,48 +184,70 @@ pub(super) fn person(
 
 pub(super) fn turn(
     ui: &mut Ui,
-    line: &Line,
+    lines: &[Line],
+    heading: bool,
     color: Color32,
     photo: Option<&egui::TextureHandle>,
     reply: Option<&str>,
 ) -> bool {
+    let first = &lines[0];
+    let last = &lines[lines.len() - 1];
     let mut selected = false;
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 11.;
-        selected |= person(ui, &line.name, color, photo);
+        if heading {
+            selected |= person(ui, &first.name, color, photo);
+        } else {
+            ui.allocate_space(vec2(30., 0.));
+        }
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 3.;
             ui.spacing_mut().interact_size.y = 17.;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().button_padding = Vec2::ZERO;
-                let name = RichText::new(&line.name).color(color).size(14.);
-                let b = ui.add_sized(
-                    vec2(
-                        (ui.available_width() - 78.).max(40.).min(
-                            ui.painter()
-                                .layout_no_wrap(line.name.clone(), FontId::proportional(14.), color)
-                                .size()
-                                .x
-                                .ceil()
-                                + 1.,
+            if heading {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().button_padding = Vec2::ZERO;
+                    let name = RichText::new(&first.name).color(color).size(14.);
+                    let b = ui.add_sized(
+                        vec2(
+                            (ui.available_width() - 78.).max(40.).min(
+                                ui.painter()
+                                    .layout_no_wrap(
+                                        first.name.clone(),
+                                        FontId::proportional(14.),
+                                        color,
+                                    )
+                                    .size()
+                                    .x
+                                    .ceil()
+                                    + 1.,
+                            ),
+                            19.,
                         ),
-                        19.,
-                    ),
-                    Button::new(name).frame(false).truncate(),
-                );
-                selected |= b.on_hover_text("Speaker details").clicked();
-                ui.label(RichText::new(clock(line.at as u64)).color(MUTED).size(12.5));
-            });
-            ui.label(RichText::new(&line.text).size(16.));
+                        Button::new(name).frame(false).truncate(),
+                    );
+                    selected |= b.on_hover_text("Speaker details").clicked();
+                    ui.label(
+                        RichText::new(clock(first.at as u64))
+                            .color(MUTED)
+                            .size(12.5),
+                    );
+                });
+            }
+            let text = lines
+                .iter()
+                .map(|line| line.text.trim())
+                .collect::<Vec<_>>()
+                .join(" ");
+            ui.label(RichText::new(text).size(16.));
             if let Some(text) = reply {
                 suggestion(ui, text);
             }
-            if !line.hits.is_empty() {
-                ui.colored_label(GOLD, line.hits.join(" · "));
+            if !last.hits.is_empty() {
+                ui.colored_label(GOLD, last.hits.join(" · "));
             }
-            if !line.fact.is_empty() {
-                ui.colored_label(RED, &line.fact);
+            if !last.fact.is_empty() {
+                ui.colored_label(RED, &last.fact);
             }
         });
     });
