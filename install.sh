@@ -20,6 +20,7 @@ fi
 ditto -x -k "$work/$zip" "$work"
 app=MeetingTranscriptions.app
 codesign --verify --strict "$work/$app"
+test -f "$work/$app/Contents/Resources/parakeet-ultra-Q8_0.gguf"
 test -f "$work/$app/Contents/Resources/ggml-base.bin"
 if pgrep -x MeetingTranscriptions >/dev/null; then
     echo "Finish your meeting and quit the running app before updating." >&2

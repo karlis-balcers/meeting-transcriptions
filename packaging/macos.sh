@@ -13,7 +13,8 @@ cp packaging/NOTICES.txt "$resources/"
 # ICNS element ic08 contains the original 256x256 PNG.
 perl -0777 -ne 'print "icns", pack("N",16+length), "ic08", pack("N",8+length), $_' packaging/icon.png > "$resources/icon.icns"
 "$bin" --prepare-model target/Resources
-cp target/Resources/ggml-base.bin "$resources/"
+cp target/Resources/{parakeet-ultra-Q8_0.gguf,ggml-base.bin} "$resources/"
+chmod 644 "$resources"/{parakeet-ultra-Q8_0.gguf,ggml-base.bin}
 plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"

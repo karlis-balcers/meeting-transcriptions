@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-set "PATH=%USERPROFILE%\.cargo\bin;%ProgramFiles%\CMake\bin;%ProgramFiles%\LLVM\bin;%PATH%"
+set "PATH=%USERPROFILE%\.cargo\bin;%ProgramFiles%\CMake\bin;%PATH%"
 if exist "dist\windows\MeetingTranscriptions.exe" (
     start "" "dist\windows\MeetingTranscriptions.exe" %*
     exit /b

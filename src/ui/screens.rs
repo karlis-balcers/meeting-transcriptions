@@ -265,7 +265,7 @@ impl App {
 
     fn ready_screen(&mut self, ui: &mut Ui) {
         let compact = ui.available_height() < 265.;
-        let setup = self.settings.local() && self.local.is_none();
+        let setup = self.settings.local_model().filter(|_| self.local.is_none());
         let busy = self.loading || self.commands.is_some();
         ScrollArea::vertical()
             .id_salt("start")
@@ -283,7 +283,7 @@ impl App {
                         "Opening audio devices…"
                     } else if self.loading {
                         "Preparing transcription…"
-                    } else if setup {
+                    } else if setup.is_some() {
                         "Set up transcription"
                     } else if !self.ready() {
                         "Choose audio sources"
@@ -320,8 +320,8 @@ impl App {
                         } else {
                             ui.spinner();
                         }
-                    } else if setup {
-                        if ui.add(primary("Download model · 148 MB", ACCENT)).clicked() {
+                    } else if let Some(model) = setup {
+                        if ui.add(primary(&model.download_label(), ACCENT)).clicked() {
                             self.load(true);
                         }
                     } else if ui
@@ -358,9 +358,11 @@ impl App {
                     }
                     if self.settings.answer_enabled || self.settings.llm_enabled {
                         ui.colored_label(GOLD, "Optional AI services enabled");
-                    } else if self.settings.local() && !compact {
+                    } else if let Some(model) = self.settings.local_model()
+                        && !compact
+                    {
                         ui.label(
-                            RichText::new("Transcribed on this device")
+                            RichText::new(format!("{}  ·  On device", model.name))
                                 .size(13.)
                                 .color(MUTED),
                         );
@@ -760,16 +762,13 @@ impl App {
                     && let Some(draft) = self.draft.clone()
                     && self.save(&draft)
                 {
+                    if self.settings.local_model() != draft.local_model() {
+                        self.local = None;
+                    }
                     self.settings = draft;
                     self.error.clear();
                     close = true;
-                    if self.settings.local()
-                        && self.local.is_none()
-                        && !self.loading
-                        && speech::model_path().is_file()
-                    {
-                        self.load(false);
-                    }
+                    self.load(false);
                 }
                 if ui.button(if editing { "Cancel" } else { "Back" }).clicked() {
                     close = true;
@@ -785,16 +784,18 @@ impl App {
                     preferences::show(ui, draft, &mut self.providers);
                 } else if self.audio_open {
                     self.audio_sources(ui);
-                    ui.label(format!(
-                        "Language  ·  {}",
+                    let language = if self.settings.local_model() == Some(speech::PARAKEET) {
+                        "Automatic"
+                    } else {
                         self.settings.language().unwrap_or("Automatic")
-                    ));
+                    };
+                    ui.label(format!("Language  ·  {language}"));
                     ui.colored_label(
                         MUTED,
-                        if self.settings.local() {
-                            "Whisper Base  ·  On device"
+                        if let Some(model) = self.settings.local_model() {
+                            format!("{}  ·  On device", model.name)
                         } else {
-                            "Server transcription"
+                            "Server transcription".into()
                         },
                     );
                 } else {

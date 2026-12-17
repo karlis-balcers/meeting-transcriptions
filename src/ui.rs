@@ -96,7 +96,7 @@ fn configure(ctx: &Context) {
 enum Background {
     Devices(Result<Devices>),
     Progress(u64),
-    Model(Result<Speech>),
+    Model(speech::LocalModel, Result<Speech>),
     Profiles(Result<Speakers>),
     Answer(u64, usize, Result<String>),
 }
@@ -262,9 +262,7 @@ impl App {
             app.start(true);
         } else {
             app.rescan();
-            if app.settings.local() && speech::model_path().is_file() {
-                app.load(false);
-            }
+            app.load(false);
         }
         app
     }
@@ -276,6 +274,12 @@ impl App {
         });
     }
     fn load(&mut self, download: bool) {
+        let Some(model) = self.settings.local_model() else {
+            return;
+        };
+        if self.loading || self.local.is_some() || (!download && !model.path().is_file()) {
+            return;
+        }
         self.loading = true;
         if download {
             self.error.clear();
@@ -286,28 +290,28 @@ impl App {
         }
         thread::spawn(move || {
             let path = if download {
-                settings::home().join(speech::MODEL)
+                model.cached()
             } else {
-                speech::model_path()
+                model.path()
             };
             let load = || {
                 if download {
                     let mut last = 0;
-                    speech::download(&path, |percent| {
+                    model.download(&path, |percent| {
                         if percent != last {
                             let _ = tx.send(Background::Progress(percent));
                             last = percent;
                         }
                     })?;
                 }
-                let result = Speech::load(&path);
-                let cached = settings::home().join(speech::MODEL);
+                let result = model.load(&path);
+                let cached = model.cached();
                 if result.is_err() && path != cached && cached.is_file() {
-                    return Speech::load(&cached);
+                    return model.load(&cached);
                 }
                 result
             };
-            let _ = tx.send(Background::Model(load()));
+            let _ = tx.send(Background::Model(model, load()));
         });
     }
     fn open_profiles(&mut self) {
@@ -389,9 +393,14 @@ impl App {
                     }
                 }
                 Background::Progress(p) => self.downloading = Some(p),
-                Background::Model(r) => {
+                Background::Model(model, r) => {
                     self.loading = false;
                     self.downloading = None;
+                    // Settings may have changed during a download or hash check.
+                    if self.settings.local_model() != Some(model) {
+                        self.load(false);
+                        continue;
+                    }
                     match r {
                         Ok(s) => self.local = Some(s),
                         Err(e) => {

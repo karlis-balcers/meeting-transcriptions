@@ -148,10 +148,10 @@ fn split_drains_odd_device_callbacks_without_loopback() {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "uses macOS speech synthesis and the packaged Whisper model"]
+#[ignore = "uses macOS speech synthesis and the packaged Parakeet Ultra model"]
 fn speech_overlap() {
     use std::process::Command;
-    whisper_rs::install_logging_hooks();
+    transcribe_cpp::disable_logging();
     let dir = tempfile::tempdir().unwrap();
     let synthesize = |name: &str, text: &str, voice: &[&str]| {
         let aiff = dir.path().join(format!("{name}.aiff"));
@@ -193,7 +193,10 @@ fn speech_overlap() {
     );
     render.resize(RATE * 6, 0.);
     let echo = room(&render, 735);
-    let speech = Speech::load(Path::new("target/Resources/ggml-base.bin")).unwrap();
+    let model = crate::speech::PARAKEET;
+    let speech = model
+        .load(&Path::new("target/Resources").join(model.file))
+        .unwrap();
     let s = Settings {
         languages: "en".into(),
         ..Default::default()
