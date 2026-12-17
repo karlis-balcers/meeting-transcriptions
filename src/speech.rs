@@ -47,6 +47,19 @@ impl Speech {
             Self::Server(http) => upload(http, samples, s),
         }
     }
+
+    // Drafts are optional. Never upload them or wait on another recording.
+    pub fn draft(&self, samples: &[f32], s: &Settings) -> Option<String> {
+        let Self::Local(model, session) = self else {
+            return None;
+        };
+        let result = session
+            .try_lock()
+            .ok()?
+            .run(samples, &model.options(s))
+            .ok()?;
+        Some(result.text.trim().to_owned())
+    }
 }
 
 const OPENAI: &str = "https://api.openai.com/v1";

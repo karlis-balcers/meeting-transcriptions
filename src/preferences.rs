@@ -331,6 +331,8 @@ pub fn show(ui: &mut Ui, s: &mut Settings, providers: &mut Providers) {
                 "Whisper Base runs offline for the selected language. Use auto for Parakeet Ultra.",
             );
         }
+        ui.checkbox(&mut s.live_drafts, "Show live drafts while speaking")
+            .on_hover_text("Refreshes provisional text on this device about once a second. Uses more CPU. Only final text is saved.");
     } else {
         ui.colored_label(
             egui::Color32::LIGHT_YELLOW,

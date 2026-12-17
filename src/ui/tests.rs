@@ -240,6 +240,63 @@ fn minimum_window_keeps_controls_and_keyboard_questions_usable() {
 }
 
 #[test]
+fn drafts_replace_each_other_and_question_fragments_stay_together() {
+    let ctx = Context::default();
+    configure(&ctx);
+    let mut app = App::new(true, None);
+    wait(&mut app, |a| !a.view.lines.is_empty());
+    app.stop();
+    wait(&mut app, |a| a.saving.is_empty());
+    app.view.lines.clear();
+    app.view.questions.clear();
+    let tx = app.events.0.clone();
+    let id = app.view.id;
+    for (session, text) in [
+        (id, "Can we meat?"),
+        (id, "Can we meet?"),
+        (id - 1, "Stale"),
+    ] {
+        tx.send(Event::Draft(
+            session,
+            audio::SYSTEM,
+            Some(("A".into(), text.into())),
+        ))
+        .unwrap();
+        app.process();
+    }
+    let labels = render(&mut app, &ctx, vec![]);
+    assert!(
+        labels.iter().any(|label| label == "Can we meet?"),
+        "{labels:?}"
+    );
+    assert!(app.view.lines.is_empty() && app.view.questions.is_empty());
+    assert!(store::transcript_text(&app.view.lines, "\n").is_empty());
+
+    tx.send(Event::Draft(id, audio::SYSTEM, None)).unwrap();
+    for (i, text) in ["Can we meet", "today?"].into_iter().enumerate() {
+        tx.send(Event::Line(
+            id,
+            Line {
+                id: i,
+                name: "A".into(),
+                at: i as f64,
+                duration: 0.9,
+                text: text.into(),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    }
+    app.process();
+    let labels = render(&mut app, &ctx, vec![]);
+    assert!(
+        labels.iter().any(|label| label == "Can we meet today?"),
+        "{labels:?}"
+    );
+    assert!(app.view.drafts.iter().all(Option::is_none));
+}
+
+#[test]
 fn long_transcript_follows_latest_then_jumps_back_to_a_quote() {
     let ctx = Context::default();
     configure(&ctx);

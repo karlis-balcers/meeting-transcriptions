@@ -188,10 +188,9 @@ pub(super) fn turn(
     heading: bool,
     color: Color32,
     photo: Option<&egui::TextureHandle>,
-    reply: Option<&str>,
+    questions: &[Question],
 ) -> bool {
     let first = &lines[0];
-    let last = &lines[lines.len() - 1];
     let mut selected = false;
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 11.;
@@ -234,20 +233,20 @@ pub(super) fn turn(
                     );
                 });
             }
-            let text = lines
-                .iter()
-                .map(|line| line.text.trim())
-                .collect::<Vec<_>>()
-                .join(" ");
-            ui.label(RichText::new(text).size(16.));
-            if let Some(text) = reply {
-                suggestion(ui, text);
-            }
-            if !last.hits.is_empty() {
-                ui.colored_label(GOLD, last.hits.join(" · "));
-            }
-            if !last.fact.is_empty() {
-                ui.colored_label(RED, &last.fact);
+            ui.label(RichText::new(store::sentence_text(lines)).size(16.));
+            for line in lines {
+                if line.questions() > 0
+                    && let Some(q) = questions.iter().find(|q| q.line == Some(line.id))
+                    && let Reply::Suggested(text) = &q.reply
+                {
+                    suggestion(ui, text);
+                }
+                if !line.hits.is_empty() {
+                    ui.colored_label(GOLD, line.hits.join(" · "));
+                }
+                if !line.fact.is_empty() {
+                    ui.colored_label(RED, &line.fact);
+                }
             }
         });
     });

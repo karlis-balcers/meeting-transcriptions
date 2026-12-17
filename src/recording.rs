@@ -21,6 +21,7 @@ pub enum Event {
     Started(u64, PathBuf),
     Levels(u64, [f32; 2], String),
     Transcribing(u64, bool),
+    Draft(u64, usize, Option<(String, String)>),
     Line(u64, Line),
     Rename(u64, String, String),
     Answer(u64, usize, Option<Result<String>>),
@@ -31,6 +32,7 @@ pub enum Event {
 
 enum Work {
     Audio(Clip),
+    Draft(usize, String, Vec<f32>),
     Text(Line),
     Rename(String, String),
     Finish(f64, String),
@@ -106,7 +108,14 @@ struct Active {
     title: String,
 }
 impl Active {
-    fn push(&mut self, src: usize, rate: u32, data: &[f32], s: &Settings) -> Result<()> {
+    fn push(
+        &mut self,
+        src: usize,
+        rate: u32,
+        data: &[f32],
+        at: Instant,
+        s: &Settings,
+    ) -> Result<()> {
         let mut result = Ok(());
         let echo = &mut self.echo;
         let delay = if src == MIC && echo.is_some() {
@@ -117,7 +126,7 @@ impl Active {
         self.gates[src].push(
             data,
             rate,
-            self.since.elapsed().as_secs_f64() - delay,
+            at.saturating_duration_since(self.since).as_secs_f64() - delay,
             s,
             |frame| {
                 if let Some(echo) = echo {
@@ -168,7 +177,7 @@ impl Active {
         result
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     fn teams_speaker(
         &mut self,
         name: String,
@@ -184,17 +193,16 @@ impl Active {
             s.remote_speaker_name.clone()
         };
         let new_meeting = !title.is_empty() && title != self.title;
-        if self.speakers[SYSTEM] != next || new_meeting || !in_meeting {
-            let through = if named && in_meeting && !new_meeting {
-                at.saturating_duration_since(self.since)
-                    .saturating_sub(audio::TEAMS_LOOKBACK)
-                    .as_secs_f64()
-            } else {
-                // A missing highlight does not identify a new speaker in the
-                // earlier audio. Finish it with its current label.
-                f64::INFINITY
-            };
-            self.release_playback(through, s)?;
+        let changed = self.speakers[SYSTEM] != next;
+        let through = if new_meeting || !in_meeting || (changed && !named) {
+            // Losing a highlight doesn't identify a new speaker in prior audio.
+            f64::INFINITY
+        } else {
+            let observed = at.saturating_duration_since(self.since).as_secs_f64();
+            self.gates[SYSTEM].teams_boundary(observed, changed, s)
+        };
+        self.release_playback(through, s)?;
+        if changed || new_meeting || !in_meeting {
             self.flush(SYSTEM)?;
         }
         self.gates[SYSTEM].hold_for_teams = in_meeting;
@@ -267,6 +275,7 @@ impl Engine {
 
     fn capture(&self, rx: Receiver<Input>, mut active: Active, demo: bool) {
         let s = &self.settings;
+        let drafts = s.live_drafts && matches!(self.speech, Some(Speech::Local(..)));
         let mut muted = false;
         let mut tick = Instant::now();
         let mut sample_index = 0;
@@ -276,8 +285,8 @@ impl Engine {
                 // Audio and controls share a FIFO. A reset is an ordered boundary,
                 // even if callbacks are running while the button is pressed.
                 match rx.recv_timeout(Duration::from_millis(40)) {
-                    Ok(Input::Frame(src, rate, data)) if src != MIC || !muted => {
-                        active.push(src, rate, &data, s)?;
+                    Ok(Input::Frame(src, rate, data, at)) if src != MIC || !muted => {
+                        active.push(src, rate, &data, at, s)?;
                     }
                     Ok(Input::Reset(id)) => {
                         let next = match self.begin(id) {
@@ -306,7 +315,7 @@ impl Engine {
                         }
                         muted = value;
                     }
-                    #[cfg(windows)]
+                    #[cfg(any(windows, all(test, target_os = "macos")))]
                     Ok(Input::Speaker {
                         name,
                         title,
@@ -332,10 +341,10 @@ impl Engine {
                 if tick.elapsed() >= Duration::from_millis(80) {
                     tick = Instant::now();
                     if active.gates[SYSTEM].hold_for_teams {
+                        // Polls normally release playback. Bound memory and
+                        // latency if the Teams UI Automation call stalls.
                         active.release_playback(
-                            tick.saturating_duration_since(active.since)
-                                .saturating_sub(audio::TEAMS_HOLDBACK)
-                                .as_secs_f64(),
+                            tick.saturating_duration_since(active.since).as_secs_f64() - 3.,
                             s,
                         )?;
                     }
@@ -343,6 +352,14 @@ impl Engine {
                     for (src, level) in levels.iter_mut().enumerate() {
                         if active.gates[src].idle(s) {
                             active.flush(src)?;
+                        }
+                        if drafts
+                            && active.tx.is_empty()
+                            && self.events.len() < 4
+                            && let Some(audio) = active.gates[src].draft()
+                        {
+                            let name = active.speakers[src].clone();
+                            let _ = active.tx.try_send(Work::Draft(src, name, audio));
                         }
                         *level = std::mem::take(&mut active.gates[src].peak);
                     }
@@ -438,10 +455,31 @@ impl Engine {
                     continue;
                 }
                 Work::Text(line) => line,
+                Work::Draft(src, name, samples) => {
+                    // Skip stale snapshots when a final clip or control is waiting.
+                    // Preview text never enters the log, stats, questions or checks.
+                    if s.live_drafts
+                        && rx.is_empty()
+                        && let Some(text) = self
+                            .speech
+                            .as_ref()
+                            .and_then(|speech| speech.draft(&samples, s))
+                        && filter.accepts(s, &text)
+                    {
+                        let speaker = aliases.get(&name).cloned().unwrap_or(name);
+                        let _ = self
+                            .events
+                            .send(Event::Draft(id, src, Some((speaker, text))));
+                    }
+                    continue;
+                }
                 Work::Audio(clip) => {
                     let speech = self.speech.as_ref().context("No speech engine")?;
                     let _ = self.events.send(Event::Transcribing(id, true));
                     let result = speech.recognize(&clip.samples, s);
+                    if s.live_drafts && s.local() {
+                        let _ = self.events.send(Event::Draft(id, clip.source, None));
+                    }
                     let _ = self.events.send(Event::Transcribing(id, false));
                     let text = match result {
                         Err(e) => {
@@ -458,6 +496,7 @@ impl Engine {
                         name: clip.speaker,
                         me: clip.source == MIC,
                         at: clip.at,
+                        end: clip.end,
                         duration: clip.duration,
                         text,
                         ..Line::default()
@@ -737,52 +776,135 @@ mod tests {
         service.join().unwrap();
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn teams_handoff_uses_the_previous_second_of_playback() {
-        let s = Settings::default();
-        let (tx, work) = bounded(4);
-        let since = Instant::now();
+    fn teams_call() -> (Active, Receiver<Work>) {
+        let (tx, work) = bounded(8);
         let mut active = Active {
             id: 1,
             tx,
-            since,
+            since: Instant::now(),
             gates: Default::default(),
             echo: None,
             speakers: ["Me".into(), "First".into()],
             title: "Teams call".into(),
         };
-        let gate = &mut active.gates[SYSTEM];
-        gate.hold_for_teams = true;
-        let samples = [vec![0.1; RATE], vec![0.2; RATE]].concat();
-        gate.push(
-            &samples,
-            RATE as u32,
-            3.,
-            &s,
-            |_| {},
-            |_| panic!("audio was not held"),
-        );
-        active.release_playback(1.92, &s).unwrap();
+        active.gates[SYSTEM].hold_for_teams = true;
+        (active, work)
+    }
+
+    #[test]
+    fn teams_handoff_counts_from_first_highlight_even_with_slow_confirmation() {
+        let s = Settings::default();
+        let (mut active, work) = teams_call();
+        let mut tracker = crate::teams::SpeakerTracker::default();
+        let first = ["First".to_string()];
+        let both = ["First".to_string(), "Second".to_string()];
+        let since = active.since;
+        for ms in [0, 150, 300] {
+            tracker.update(&first, since + Duration::from_millis(ms));
+        }
+        // Playback starts at 1 s. The second voice starts at 2 s, first
+        // lights up at 3 s, and is only confirmed by the poll at 3.8 s.
+        let mut previous = 1000;
+        for ms in [1800, 2000, 2800, 3000, 3500, 3800, 4000] {
+            let at = since + Duration::from_millis(ms);
+            let level = if ms <= 2000 { 0.1 } else { 0.2 };
+            let samples = vec![level; (ms - previous) as usize * RATE / 1000];
+            active.push(SYSTEM, RATE as u32, &samples, at, &s).unwrap();
+            let names = if ms < 3000 { &first[..] } else { &both[..] };
+            let (name, observed) = tracker.update(names, at);
+            active
+                .teams_speaker(name.into(), "Teams call".into(), true, observed, &s)
+                .unwrap();
+            if ms < 3800 {
+                assert!(work.is_empty());
+            }
+            previous = ms;
+        }
+        active.split(&s).unwrap();
+        for (name, level, seconds) in [("First", 0.1, 1), ("Second", 0.2, 2)] {
+            let Work::Audio(clip) = work.try_recv().unwrap() else {
+                panic!("expected playback audio")
+            };
+            assert_eq!(clip.speaker, name);
+            assert_eq!(clip.duration, seconds as f64);
+            assert_eq!(clip.samples, vec![level; RATE * seconds]);
+        }
+        assert!(work.is_empty());
+    }
+
+    #[test]
+    fn teams_cut_follows_a_nearby_pause_in_either_direction() {
+        let s = Settings::default();
+        // The predicted boundary at 2 s lands inside the first or second word.
+        for first_frames in [35, 57] {
+            let (mut active, work) = teams_call();
+            let samples = [
+                vec![0.1; audio::FRAME * first_frames],
+                vec![0.; audio::FRAME * 6],
+                vec![0.2; audio::FRAME * (94 - first_frames)],
+            ]
+            .concat();
+            let at = active.since + Duration::from_secs(3);
+            active.push(SYSTEM, RATE as u32, &samples, at, &s).unwrap();
+            for name in ["First", "Second"] {
+                active
+                    .teams_speaker(name.into(), "Teams call".into(), true, at, &s)
+                    .unwrap();
+            }
+            active.split(&s).unwrap();
+            for (name, level, frames) in [
+                ("First", 0.1, first_frames),
+                ("Second", 0.2, 94 - first_frames),
+            ] {
+                let Work::Audio(clip) = work.try_recv().unwrap() else {
+                    panic!("missing audio")
+                };
+                assert_eq!(clip.speaker, name);
+                let voice: Vec<_> = clip.samples.into_iter().filter(|x| *x != 0.).collect();
+                assert_eq!(voice, vec![level; frames * audio::FRAME]);
+            }
+            assert!(work.is_empty());
+        }
+    }
+
+    #[test]
+    fn teams_flicker_and_fallback_do_not_steal_the_tail() {
+        let s = Settings::default();
+        let (mut active, work) = teams_call();
+        let mut tracker = crate::teams::SpeakerTracker::default();
+        let since = active.since;
+        let first = ["First".to_string()];
+        for ms in [0, 150, 300] {
+            tracker.update(&first, since + Duration::from_millis(ms));
+        }
         active
-            .teams_speaker(
-                "Second".into(),
-                "Teams call".into(),
-                true,
-                since + Duration::from_secs(3),
+            .push(
+                SYSTEM,
+                RATE as u32,
+                &vec![0.1; RATE],
+                since + Duration::from_secs(1),
                 &s,
             )
             .unwrap();
-        active.split(&s).unwrap();
-
-        for (name, level) in [("First", 0.1), ("Second", 0.2)] {
-            let Work::Audio(clip) = work.try_recv().unwrap() else {
-                panic!("expected playback audio");
-            };
-            assert_eq!(clip.speaker, name);
-            assert_eq!(clip.duration, 1.);
-            assert_eq!(clip.samples, vec![level; RATE]);
+        for (ms, names) in [
+            (1000, &["Second".into()][..]),
+            (1150, &first[..]),
+            (1300, &[][..]),
+            (1850, &[]),
+            (2350, &[]),
+        ] {
+            let (name, at) = tracker.update(names, since + Duration::from_millis(ms));
+            assert_eq!(name, if ms < 2350 { "First" } else { "" });
+            active
+                .teams_speaker(name.into(), "Teams call".into(), true, at, &s)
+                .unwrap();
         }
+        assert_eq!(active.speakers[SYSTEM], s.remote_speaker_name);
+        let Work::Audio(clip) = work.try_recv().unwrap() else {
+            panic!("missing audio")
+        };
+        assert_eq!(clip.speaker, "First");
+        assert_eq!(clip.samples, vec![0.1; RATE]);
         assert!(work.is_empty());
     }
 
@@ -806,7 +928,9 @@ mod tests {
             for i in 0..(25 + 38 + delay) {
                 assert!(work.is_empty());
                 let level = if i < 25 { 0.1 } else { 0. };
-                active.push(src, 48000, &[level; 960], &s).unwrap();
+                active
+                    .push(src, 48000, &[level; 960], Instant::now(), &s)
+                    .unwrap();
             }
             let Work::Audio(clip) = work.try_recv().unwrap() else {
                 panic!("expected speech at the pause")
@@ -889,7 +1013,7 @@ mod tests {
         let (input, frames) = unbounded();
         let first = engine.begin(1).unwrap();
         let worker = thread::spawn(move || engine.capture(frames, first, false));
-        let audio = |src| Input::Frame(src, RATE as u32, vec![0.1; RATE]);
+        let audio = |src| Input::Frame(src, RATE as u32, vec![0.1; RATE], Instant::now());
         input.send(audio(MIC)).unwrap();
         input.send(Input::Split).unwrap();
         blocked.recv_timeout(Duration::from_secs(5)).unwrap();
