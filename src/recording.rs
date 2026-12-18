@@ -38,6 +38,8 @@ enum Work {
     Finish(f64, String),
 }
 
+const MAX_CONCURRENT_ANSWERS: usize = 4;
+
 #[derive(Clone)]
 struct Engine {
     settings: Arc<Settings>,
@@ -521,51 +523,61 @@ impl Engine {
                 .as_ref()
                 .filter(|_| insights::should_answer(s, &line));
             if advisor.is_some() || reply.is_some() {
-                let context = lines[position.saturating_sub(s.llm_context_lines)..=position]
+                let context = lines[position.saturating_sub(s.llm_context_lines)..position]
                     .iter()
                     .map(Line::format)
                     .collect::<Vec<_>>()
                     .join("\n");
                 if let Some(tx) = reply {
                     let _ = self.events.send(Event::Answer(id, line.id, None));
-                    if tx.try_send((line.id, context.clone())).is_err() {
+                    if tx.send((line.clone(), context.clone())).is_err() {
                         let _ = self.events.send(Event::Answer(
                             id,
                             line.id,
-                            Some(Err(anyhow::anyhow!("Answer queue full. Ask again below."))),
+                            Some(Err(anyhow::anyhow!(
+                                "Answer workers stopped. Ask again below."
+                            ))),
                         ));
                     }
                 }
                 if let Some(tx) = &advisor {
+                    let context = if context.is_empty() {
+                        line.format()
+                    } else {
+                        format!("{context}\n{}", line.format())
+                    };
                     let _ = tx.try_send((line, context));
                 }
             }
         }
     }
 
-    // A slow check must not delay a reply. This worker also completes the
-    // last question after Stop without holding up saving or the next meeting.
-    fn answers(&self, id: u64) -> Option<Sender<(usize, String)>> {
+    // Answer workers share a queue and drain it after Stop without holding
+    // up transcript saving or the next meeting.
+    fn answers(&self, id: u64) -> Option<Sender<(Line, String)>> {
         if self.speech.is_none()
             || !self.settings.answer_enabled
             || self.settings.answer_applies_to == "manual"
         {
             return None;
         }
-        let (tx, rx) = bounded::<(usize, String)>(3);
-        let s = self.settings.clone();
-        let events = self.events.clone();
-        thread::spawn(move || {
-            for (line_id, context) in rx {
-                let answer = insights::answer(&s, &context, false);
-                if events
-                    .send(Event::Answer(id, line_id, Some(answer)))
-                    .is_err()
-                {
-                    break;
+        let (tx, rx) = unbounded::<(Line, String)>();
+        for _ in 0..MAX_CONCURRENT_ANSWERS {
+            let rx = rx.clone();
+            let s = self.settings.clone();
+            let events = self.events.clone();
+            thread::spawn(move || {
+                for (line, context) in rx {
+                    let answer = insights::answer(&s, &line.format(), &context, false);
+                    if events
+                        .send(Event::Answer(id, line.id, Some(answer)))
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-            }
-        });
+            });
+        }
         Some(tx)
     }
 
@@ -693,7 +705,10 @@ mod tests {
         let mut line = Line::default();
         insights::checks(&s, &mut line, "Testing starts on Friday.").unwrap();
         assert_eq!(line.mood, "calm");
-        assert_eq!(insights::answer(&s, "When?", true).unwrap(), "Friday");
+        assert_eq!(
+            insights::answer(&s, "When?", "Testing starts on Friday.", true).unwrap(),
+            "Friday"
+        );
         service.join().unwrap();
     }
 
@@ -716,14 +731,23 @@ mod tests {
                 assert!(buf.starts_with("POST /api/chat "));
                 let body: serde_json::Value =
                     serde_json::from_str(buf.split_once("\r\n\r\n").unwrap().1).unwrap();
-                let sent = body["messages"][1]["content"].as_str().unwrap();
-                assert!(sent.contains("Alex: Testing starts Thursday."));
-                assert_eq!(sent.contains("My question:"), manual);
-                assert_eq!(sent.contains("Private follow-up"), manual);
+                let prompt = body["messages"][0]["content"].as_str().unwrap();
+                assert!(prompt.contains("Answer only the question in question_to_answer."));
+                assert!(prompt.contains("Never answer or recap earlier questions."));
+                let sent: serde_json::Value =
+                    serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+                let transcript = sent["prior_transcript"].as_str().unwrap();
+                assert!(
+                    transcript.contains("Alex: Testing starts Thursday. What about the budget?")
+                );
+                assert!(!transcript.contains("Private follow-up"));
                 if !manual {
-                    assert!(sent.contains("Robin: Is that confirmed?"));
+                    assert_eq!(sent["question_to_answer"], "Robin: Is that confirmed?");
+                    assert!(!transcript.contains("Is that confirmed?"));
                     ready.send(()).unwrap();
                     allow.recv_timeout(Duration::from_secs(5)).unwrap();
+                } else {
+                    assert_eq!(sent["question_to_answer"], "Private follow-up");
                 }
                 let body = r#"{"message":{"content":"Check with Alex."}}"#;
                 write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
@@ -738,7 +762,8 @@ mod tests {
         let meeting = engine.begin(1).unwrap();
         let first = Line {
             name: "Alex".into(),
-            text: "Testing starts Thursday.".into(),
+            text: "Testing starts Thursday. What about the budget?".into(),
+            me: true,
             ..Default::default()
         };
         meeting.tx.send(Work::Text(first.clone())).unwrap();
@@ -770,9 +795,75 @@ mod tests {
         let lines = [first];
         let q = crate::questions::Question::typed("Private follow-up".into(), &lines, true);
         assert_eq!(
-            insights::answer(&engine.settings, &q.context(&lines, 6), true).unwrap(),
+            insights::answer(
+                &engine.settings,
+                &q.text,
+                &q.transcript_context(&lines, 6),
+                true
+            )
+            .unwrap(),
             "Check with Alex."
         );
+        service.join().unwrap();
+    }
+
+    #[test]
+    fn detected_questions_can_finish_out_of_order() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (events, rx) = unbounded();
+        let engine = Engine {
+            events,
+            speech: Some(Speech::Server(crate::speech::client(5.).unwrap())),
+            settings: Arc::new(Settings {
+                answer_enabled: true,
+                answer_base_url: format!("http://{}", server.local_addr().unwrap()),
+                ..Settings::default()
+            }),
+        };
+        let requests = engine.answers(7).unwrap();
+        let (first_seen, first_ready) = bounded(1);
+        let (release, proceed) = bounded(1);
+        let service = thread::spawn(move || {
+            let reply = |socket: &mut std::net::TcpStream, answer: &str| {
+                let body = serde_json::json!({"message": {"content": answer}}).to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            };
+            let (mut first, _) = server.accept().unwrap();
+            read_request(&mut first);
+            first_seen.send(()).unwrap();
+            let (mut second, _) = server.accept().unwrap();
+            read_request(&mut second);
+            reply(&mut second, "Second reply");
+            proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+            reply(&mut first, "First reply");
+        });
+        let submit = |id, question: &str| {
+            requests
+                .send((
+                    Line {
+                        id,
+                        name: "Alex".into(),
+                        text: question.into(),
+                        ..Line::default()
+                    },
+                    String::new(),
+                ))
+                .unwrap();
+        };
+        submit(1, "When is testing?");
+        first_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        submit(2, "What is the budget?");
+        let Event::Answer(7, 2, Some(second)) = rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("the second question should finish while the first is still waiting");
+        };
+        assert_eq!(second.unwrap(), "Second reply");
+        release.send(()).unwrap();
+        let Event::Answer(7, 1, Some(first)) = rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("the first reply should go back to the first question");
+        };
+        assert_eq!(first.unwrap(), "First reply");
         service.join().unwrap();
     }
 

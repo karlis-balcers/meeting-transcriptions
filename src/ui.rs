@@ -538,14 +538,15 @@ impl App {
         if enabled {
             let tx = self.background.0.clone();
             let s = self.settings.clone();
-            let context = q.context(&v.lines, s.llm_context_lines);
+            let context = q.transcript_context(&v.lines, s.llm_context_lines);
+            let question = q.text.clone();
             let id = v.id;
             let index = v.questions.len();
             thread::spawn(move || {
                 let _ = tx.send(Background::Answer(
                     id,
                     index,
-                    insights::answer(&s, &context, true),
+                    insights::answer(&s, &question, &context, true),
                 ));
             });
         }

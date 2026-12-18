@@ -94,7 +94,7 @@ impl Providers {
     }
 
     fn codex(&mut self, ui: &mut Ui, model: &mut String, effort: &mut String) {
-        ui.colored_label(MUTED, "Uses your Codex sign-in. Meeting text goes to OpenAI. Each request counts toward your usage.");
+        ui.colored_label(MUTED, "Uses your Codex sign-in. Meeting text goes to the model provider. Each request counts toward your usage.");
         let Lookup::Loaded(Ok(path)) = &self.cli else {
             return;
         };
@@ -256,6 +256,19 @@ fn provider(ui: &mut Ui, s: &mut Settings, answer: bool, providers: &mut Provide
         }
     });
     if api == codex::PROVIDER {
+        if answer {
+            ui.checkbox(&mut s.answer_codex_web_search, "Allow web search");
+            ui.checkbox(
+                &mut s.answer_codex_connected_sources,
+                "Use connected Codex apps and plugins",
+            );
+            if s.answer_codex_web_search || s.answer_codex_connected_sources {
+                ui.colored_label(
+                    MUTED,
+                    "Lookups may send parts of the question or transcript to search or connected services.",
+                );
+            }
+        }
         providers.codex(ui, model, effort);
         return;
     }
