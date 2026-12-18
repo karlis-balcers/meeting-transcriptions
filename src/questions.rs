@@ -73,18 +73,14 @@ impl Question {
         }
     }
 
-    pub fn context(&self, lines: &[Line], recent: usize) -> String {
+    pub fn transcript_context(&self, lines: &[Line], recent: usize) -> String {
         let start = lines.len().saturating_sub(recent);
         let earlier = self.quote(&lines[..start]).map(Line::format);
-        let transcript = earlier
+        earlier
             .into_iter()
             .chain(lines[start..].iter().map(Line::format))
             .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "Meeting transcript:\n{transcript}\n\nMy question:\n{}",
-            self.text
-        )
+            .join("\n")
     }
 }
 
@@ -135,10 +131,10 @@ mod tests {
         let manual = Question::typed("When is testing?".into(), &lines, false);
         assert!(matches!(manual.reply, Reply::Local));
         assert_eq!(manual.quote(&lines).unwrap().id, 4);
-        let ctx = manual.context(&lines, 1);
+        let ctx = manual.transcript_context(&lines, 1);
         assert!(ctx.contains("Robin: Testing") && ctx.contains("Alex: I will"));
         assert!(!ctx.contains("When can"));
-        assert!(ctx.ends_with("When is testing?"));
+        assert!(!ctx.contains("When is testing?"));
         assert!(
             Question::typed("What is the budget?".into(), &lines, false)
                 .quote(&lines)
