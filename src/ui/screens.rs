@@ -375,16 +375,22 @@ impl App {
         let v = &mut self.view;
         let mut selected = None;
         let locate = v.locate.take();
-        if v.width != ui.available_width() {
+        let resized = v.width != ui.available_width();
+        if resized {
             v.width = ui.available_width();
             v.heights.clear();
         }
-        ScrollArea::vertical()
+        let restore = v
+            .scroll_anchor
+            .take()
+            .filter(|_| resized && locate.is_none());
+        let scroll = ScrollArea::vertical()
             .id_salt((v.id, Tab::Transcript))
             .stick_to_bottom(locate.is_none())
             .animated(false)
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .show_viewport(ui, |ui, viewport| {
+                let scroll_top = ui.cursor().top() + viewport.top();
                 if v.lines.is_empty() && v.drafts.iter().all(Option::is_none) {
                     ui.add_space(((ui.available_height() - 90.) * 0.42).max(0.));
                     ui.vertical_centered(|ui| {
@@ -437,6 +443,19 @@ impl App {
                     ) {
                         selected = Some(line.name.clone());
                     }
+                    // Rewrapping earlier turns changes their combined height.
+                    // Keep the reader on the same text instead of the same pixel.
+                    let y = top - scroll_top;
+                    let height = ui.min_rect().bottom() - top;
+                    if v.scroll_anchor.is_none() && y + height > 0. {
+                        v.scroll_anchor = Some((first.id, y));
+                    }
+                    if let Some((id, old_y)) = restore
+                        && lines.iter().any(|l| l.id == id)
+                    {
+                        let target_y = if old_y + height > 0. { old_y } else { 0. };
+                        ui.scroll_with_delta(vec2(0., target_y - y));
+                    }
                     ui.add_space(6.);
                     v.heights
                         .insert(line.id, (first.id, heading, ui.cursor().top() - top));
@@ -452,7 +471,17 @@ impl App {
                 if v.transcribing && !v.lines.is_empty() {
                     ui.colored_label(MUTED, "Transcribing…");
                 }
+                viewport.top()
             });
+        let at_end = scroll.state.offset.y >= scroll.content_size.y - scroll.inner_rect.height();
+        if at_end {
+            v.scroll_anchor = None;
+        }
+        // ScrollArea applies its new offset after painting. Repeat the layout
+        // before presenting a frame at the obsolete offset (sometimes blank).
+        if scroll.inner != scroll.state.offset.y && (resized || at_end || locate.is_some()) {
+            ui.ctx().request_discard("Apply transcript scroll position");
+        }
         if let Some(name) = selected {
             v.select(&name);
             v.tab = Tab::Details;
