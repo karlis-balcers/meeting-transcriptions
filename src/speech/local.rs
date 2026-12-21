@@ -7,12 +7,15 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use transcribe_cpp::{
-    Backend, Model, ModelOptions, RunExtension, RunOptions, SessionOptions, TimestampKind,
-    WhisperRunOptions,
+    Backend, DeviceType, Error, Model, ModelOptions, RunExtension, RunOptions, Session,
+    SessionOptions, TimestampKind, WhisperRunOptions,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +25,127 @@ pub struct LocalModel {
     url: &'static str,
     bytes: u64,
     sha256: &'static str,
+}
+
+pub struct LocalEngine {
+    spec: LocalModel,
+    path: PathBuf,
+    session: Mutex<Session>,
+    // The UI can read the current device without waiting for inference.
+    gpu_name: String,
+    using_gpu: AtomicBool,
+}
+
+#[cfg(windows)]
+fn init_windows_backends() -> Result<()> {
+    use std::sync::OnceLock;
+    use transcribe_cpp::{BackendMask, init_backends_with};
+    use windows::{
+        Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        },
+        core::{s, w},
+    };
+
+    // Windows builds delay-load Vulkan. Never enter ggml's Vulkan code without a
+    // system loader. Registration is process-global and must precede probing.
+    static INIT: OnceLock<transcribe_cpp::Result<()>> = OnceLock::new();
+    let result = INIT.get_or_init(|| {
+        // SAFETY: use only the system DLL, with terminated constant names.
+        // Keep the module loaded for the lifetime of the native registry.
+        let vulkan = transcribe_cpp::allowed_backends().contains(BackendMask::VULKAN)
+            && unsafe {
+                LoadLibraryExW(w!("vulkan-1.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                    .is_ok_and(|dll| GetProcAddress(dll, s!("vkGetInstanceProcAddr")).is_some())
+            };
+        let allowed = if vulkan {
+            BackendMask::ALL
+        } else {
+            BackendMask::CPU
+        };
+        init_backends_with(None::<&Path>, allowed)
+    });
+    result.as_ref().map_err(|e| anyhow::anyhow!("{e}")).copied()
+}
+
+fn retry_on_cpu<T>(
+    result: transcribe_cpp::Result<T>,
+    can_fall_back: bool,
+    retry: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    match result {
+        Err(e @ (Error::Backend(_) | Error::OutOfMemory(_))) if can_fall_back => {
+            retry().with_context(|| format!("CPU fallback failed after {e}"))
+        }
+        other => Ok(other?),
+    }
+}
+
+impl LocalEngine {
+    fn open(path: &Path, backend: Backend) -> transcribe_cpp::Result<(Session, String)> {
+        let model = Model::load_with(
+            path,
+            &ModelOptions {
+                backend,
+                ..Default::default()
+            },
+        )?;
+        let session = model.session_with(&SessionOptions {
+            n_threads: std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 6))
+                as i32,
+            ..Default::default()
+        })?;
+        // Use the device bound to this model, not the list of available devices.
+        let device = model.device()?;
+        let gpu_name = gpu_label(device.device_type, &device.kind, &device.description);
+        Ok((session, gpu_name))
+    }
+
+    fn device(&self) -> &str {
+        if self.using_gpu.load(Ordering::Relaxed) {
+            &self.gpu_name
+        } else {
+            "CPU"
+        }
+    }
+
+    pub(super) fn run(&self, samples: &[f32], s: &Settings, draft: bool) -> Result<String> {
+        let mut session = if draft {
+            self.session.try_lock().ok().context("Speech engine busy")?
+        } else {
+            self.session
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Speech engine failed"))?
+        };
+        let options = self.spec.options(s);
+        let result = retry_on_cpu(
+            session.run(samples, &options),
+            self.using_gpu.load(Ordering::Relaxed),
+            || {
+                // A larger clip can exhaust GPU memory after a successful load.
+                // Recheck the file before reopening and keep the replacement
+                // session for subsequent clips, including live drafts.
+                self.spec.verify_file(&self.path)?;
+                *session = Self::open(&self.path, Backend::Cpu)?.0;
+                self.using_gpu.store(false, Ordering::Relaxed);
+                Ok(session.run(samples, &options)?)
+            },
+        )?;
+        Ok(result.text.trim().to_owned())
+    }
+}
+
+fn gpu_label(device: DeviceType, kind: &str, description: &str) -> String {
+    if !matches!(device, DeviceType::Gpu | DeviceType::Igpu) {
+        return String::new();
+    }
+    let api = match kind {
+        "metal" => "Metal",
+        "vulkan" => "Vulkan",
+        "cuda" => "CUDA",
+        other => other,
+    };
+    format!("GPU ({api}) · {description}")
 }
 
 pub const PARAKEET: LocalModel = LocalModel {
@@ -71,6 +195,14 @@ impl Settings {
 }
 
 impl LocalModel {
+    pub fn label(self, speech: Option<&Speech>) -> String {
+        let device = match speech {
+            Some(Speech::Local(engine)) if engine.spec == self => engine.device(),
+            _ => "On device",
+        };
+        format!("{}  ·  {device}", self.name)
+    }
+
     pub fn download_label(self) -> String {
         format!("Download {} · {} MB", self.name, self.bytes / 1_000_000)
     }
@@ -134,7 +266,7 @@ impl LocalModel {
         Ok(())
     }
 
-    pub fn load(self, path: &Path) -> Result<Speech> {
+    fn verify_file(self, path: &Path) -> Result<()> {
         let mut file =
             fs::File::open(path).with_context(|| format!("Cannot open {}", self.name))?;
         ensure!(
@@ -142,24 +274,29 @@ impl LocalModel {
             "Unexpected {} size. Reinstall the speech model.",
             self.name
         );
-        // Hash in chunks. The native CPU backend then maps the verified file,
-        // avoiding an extra model-sized allocation during startup.
+        // Hash in chunks to avoid an extra model-sized allocation.
         let mut hash = Sha256::new();
         let bytes = std::io::copy(&mut file, &mut hash)?;
-        self.verify(hash, bytes)?;
-        let model = Model::load_with(
-            path,
-            &ModelOptions {
-                backend: Backend::Cpu,
-                ..Default::default()
-            },
-        )?;
-        let session = model.session_with(&SessionOptions {
-            n_threads: std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 6))
-                as i32,
-            ..Default::default()
-        })?;
-        Ok(Speech::Local(self, Arc::new(Mutex::new(session))))
+        self.verify(hash, bytes)
+    }
+
+    pub fn load(self, path: &Path) -> Result<Speech> {
+        self.verify_file(path)?;
+        #[cfg(windows)]
+        init_windows_backends()?;
+        // Auto probes discrete GPUs, then integrated GPUs, then CPU. Weight
+        // allocation and session creation can still fail after that probe.
+        let (session, gpu_name) =
+            retry_on_cpu(LocalEngine::open(path, Backend::Auto), true, || {
+                Ok(LocalEngine::open(path, Backend::Cpu)?)
+            })?;
+        Ok(Speech::Local(Arc::new(LocalEngine {
+            spec: self,
+            path: path.to_owned(),
+            session: Mutex::new(session),
+            using_gpu: AtomicBool::new(!gpu_name.is_empty()),
+            gpu_name,
+        })))
     }
 
     pub(super) fn options(self, s: &Settings) -> RunOptions {
@@ -191,6 +328,47 @@ impl LocalModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_discrete_and_integrated_gpus_only_after_selection() {
+        assert_eq!(
+            gpu_label(DeviceType::Gpu, "vulkan", "Example Graphics"),
+            "GPU (Vulkan) · Example Graphics"
+        );
+        assert_eq!(
+            gpu_label(DeviceType::Igpu, "metal", "Example Chip"),
+            "GPU (Metal) · Example Chip"
+        );
+        assert!(gpu_label(DeviceType::Cpu, "cpu", "Example CPU").is_empty());
+        assert_eq!(PARAKEET.label(None), "Parakeet Ultra  ·  On device");
+    }
+
+    #[test]
+    fn retries_compute_failures_once_but_preserves_audio_and_cpu_errors() {
+        for error in [
+            Error::Backend("device".into()),
+            Error::OutOfMemory("weights".into()),
+        ] {
+            assert_eq!(retry_on_cpu(Err(error), true, || Ok("cpu")).unwrap(), "cpu");
+        }
+        let no_retry = || -> Result<&str> { panic!("unexpected CPU retry") };
+        assert_eq!(retry_on_cpu(Ok("gpu"), true, no_retry).unwrap(), "gpu");
+        let input = retry_on_cpu(Err(Error::InputTooLong("clip".into())), true, no_retry);
+        assert!(matches!(
+            input.unwrap_err().downcast::<Error>(),
+            Ok(Error::InputTooLong(_))
+        ));
+        let cpu = retry_on_cpu(Err(Error::Backend("cpu".into())), false, no_retry);
+        assert!(matches!(
+            cpu.unwrap_err().downcast::<Error>(),
+            Ok(Error::Backend(_))
+        ));
+        let both = retry_on_cpu::<()>(Err(Error::Backend("gpu".into())), true, || {
+            anyhow::bail!("cpu unavailable")
+        });
+        let message = format!("{:#}", both.unwrap_err());
+        assert!(message.contains("gpu") && message.contains("cpu unavailable"));
+    }
 
     #[test]
     fn local_settings_select_ultra_and_preserve_other_languages_and_servers() {
@@ -239,6 +417,8 @@ mod tests {
     #[ignore = "requires both packaged models in target/Resources"]
     fn packaged_languages_match_settings() {
         use std::collections::BTreeSet;
+        #[cfg(windows)]
+        init_windows_backends().unwrap();
         for spec in [PARAKEET, WHISPER] {
             let model = Model::load_with(
                 Path::new("target/Resources").join(spec.file),

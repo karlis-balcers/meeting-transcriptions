@@ -1,6 +1,6 @@
 # Meeting Transcriptions
 
-A Rust desktop app for live meeting transcripts. Record your microphone, the sound playing through your speakers or headphones, or both. [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) transcribes on your CPU by default. It runs offline without a dedicated GPU, Python or an API key.
+A Rust desktop app for live meeting transcripts. Record your microphone, the sound playing through your speakers or headphones, or both. [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) transcribes offline using a compatible GPU when available and the CPU otherwise. No Python or API key is required.
 
 ## Install a prebuilt app
 
@@ -51,6 +51,16 @@ Leave both sources on for a call, or click **Microphone + system audio** to chan
 
 ![Compact transcript in demo mode with four turns and two detected questions](docs/screenshot.png)
 
+### Check GPU acceleration
+
+Open **Settings → Transcription → On device** after the model loads, or **Details** while recording. The app shows the model and the device it actually uses. Both local models try discrete GPUs first, then integrated GPUs.
+
+- **GPU (Metal)** uses the Apple silicon GPU.
+- **GPU (Vulkan)** uses a compatible Windows graphics driver, including on NVIDIA RTX cards. The packaged app needs no CUDA Toolkit or Vulkan SDK.
+- **CPU** means the model is running on the processor. If the GPU runs out of memory or reports a backend error during transcription, the app retries that clip on the CPU and keeps using it until the model reloads.
+
+Some CPU activity is normal even with GPU acceleration. Audio capture, filtering and parts of transcription still run on the CPU.
+
 ### Choose a transcription language
 
 Leave **Settings → Transcription → On device** selected. The audio panel shows which model is active. Only that model loads into memory.
@@ -78,7 +88,7 @@ On Windows, the display holds still while you move or resize the window. Recordi
 
 The app checks each source every 20 ms. By default, a **0.75-second pause** sends the speech so far for transcription. A brief click during a pause is ignored. If Windows stops delivering playback audio, the app counts any quiet audio already received toward the pause. **Transcribing…** appears while the speech engine works. Continuous speech is split at 12 seconds by default. In the last second before that limit, a brief pause can end the clip to avoid cutting a word. **Split now** and a Teams speaker change can also end a segment early.
 
-For an earlier preview, enable **Settings → Transcription → On device → Show live drafts while speaking**. The app transcribes the growing clip locally about once a second when the model is free. The italic draft can change as more speech arrives. Only final text is saved, copied, counted or used for questions and live checks. Drafts use extra CPU and are off by default. Server transcription continues to send complete clips only.
+For an earlier preview, enable **Settings → Transcription → On device → Show live drafts while speaking**. The app transcribes the growing clip locally about once a second when the model is free. The italic draft can change as more speech arrives. Only final text is saved, copied, counted or used for questions and live checks. Drafts use extra processing power and are off by default. Server transcription continues to send complete clips only.
 
 On Windows the app watches Teams compact view and the speaker highlights on visible tiles in the full meeting window. It buffers roughly 1.5 seconds of playback. Once a new name is confirmed, the app counts back one second from the **first highlight** and looks for a pause within 320 ms of that point. With no nearby pause, it uses the one-second estimate. Losing the highlight keeps earlier speech with the last known speaker. Overlapping voices, missing highlights and unusual delays can still cause mistakes.
 
@@ -146,7 +156,7 @@ The app reads the previous `settings.json` when `settings-rust.json` is absent. 
 Packaged users can skip this section. Developers need current stable [Rust](https://rustup.rs/) and CMake. Cargo resolves Rust dependencies from `Cargo.lock`.
 
 - macOS needs Xcode Command Line Tools. Install CMake with `brew install cmake`. Run `./run.sh`.
-- Windows needs Visual Studio Build Tools with **Desktop development with C++**, the Windows SDK and CMake. Run `run_win.bat`.
+- Windows x64 needs Visual Studio Build Tools with **Desktop development with C++**, the Windows SDK, CMake and the [Vulkan SDK](https://vulkan.lunarg.com/sdk/home#windows) (CI uses 1.4.350.0). Open a new terminal so `VULKAN_SDK` is set and run `run_win.bat`.
 
 The launchers prefer a local packaged app when available. Run `cargo run --release --locked` to build directly. For a no-device UI demo use `cargo run --release --locked -- --demo`.
 
@@ -163,6 +173,8 @@ After building the macOS package, run `cargo test --release --locked -- --ignore
 ### Create an offline package
 
 Run `./packaging/macos.sh` or `.\packaging\windows.ps1` on the target OS. Both build a release, verify both models, exercise offline inference with each and create a ZIP in `dist/`. The optional `install.sh` and `install.ps1` scripts use a local ZIP if present, otherwise the latest checksummed release. They preserve the previous installation and refuse to interrupt a running meeting.
+
+Run the packaged executable with `--smoke-test` to exercise both models with synthetic silence. To check CPU fallback, start a fresh process with `TRANSCRIBE_BACKENDS=cpu` and verify both models show **CPU**. Clear the variable to restore automatic selection. On Windows, use the app's device label to check the result because the release executable has no console.
 
 ### Automatic releases
 

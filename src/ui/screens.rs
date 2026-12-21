@@ -378,10 +378,10 @@ impl App {
                     } else if let Some(model) = self.settings.local_model()
                         && !compact
                     {
-                        ui.label(
-                            RichText::new(format!("{}  ·  On device", model.name))
-                                .size(13.)
-                                .color(MUTED),
+                        let label = model.label(self.local.as_ref());
+                        ui.add(
+                            egui::Label::new(RichText::new(label).size(13.).color(MUTED))
+                                .truncate(),
                         );
                     }
                 });
@@ -847,7 +847,7 @@ impl App {
                 if self.updates_open {
                     self.update_screen(ui);
                 } else if let Some(draft) = self.draft.as_mut() {
-                    preferences::show(ui, draft, &mut self.providers);
+                    preferences::show(ui, draft, &mut self.providers, self.local.as_ref());
                 } else if self.audio_open {
                     self.audio_sources(ui);
                     let language = if self.settings.local_model() == Some(speech::PARAKEET) {
@@ -856,14 +856,6 @@ impl App {
                         self.settings.language().unwrap_or("Automatic")
                     };
                     ui.label(format!("Language  ·  {language}"));
-                    ui.colored_label(
-                        MUTED,
-                        if let Some(model) = self.settings.local_model() {
-                            format!("{}  ·  On device", model.name)
-                        } else {
-                            "Server transcription".into()
-                        },
-                    );
                 } else {
                     self.book(ui);
                 }
@@ -1048,6 +1040,13 @@ impl App {
                     .on_hover_text(help)
                     .changed();
             }
+        }
+        if !demo {
+            let label = self.settings.local_model().map_or_else(
+                || "Server transcription".into(),
+                |model| model.label(self.local.as_ref()),
+            );
+            ui.colored_label(MUTED, label);
         }
         if changed {
             self.auto = false;
