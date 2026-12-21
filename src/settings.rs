@@ -79,6 +79,8 @@ pub struct Settings {
     pub answer_base_url: String,
     pub answer_model: String,
     pub answer_reasoning_effort: String,
+    pub answer_codex_web_search: bool,
+    pub answer_codex_connected_sources: bool,
     pub answer_api_key_env: String,
     pub answer_context: String,
     pub answer_prompt: String,
@@ -111,6 +113,7 @@ impl Default for Settings {
             custom_checks:vec![Check{name:"Action item".into(), prompt:"Does the latest line assign a task or make a commitment?".into(), applies_to:"everyone".into(),enabled:false}],
             answer_enabled:false, answer_api:"ollama".into(), answer_base_url:"http://127.0.0.1:11434".into(),
             answer_model:"llama3.2:3b".into(), answer_reasoning_effort:String::new(), answer_api_key_env:String::new(),
+            answer_codex_web_search:true, answer_codex_connected_sources:true,
             answer_context:String::new(), answer_prompt:"Draft a short answer I can say aloud in the same language. If uncertain, say what to check.".into(),
             answer_applies_to:"others".into(), answer_timeout_seconds:30.,
         }

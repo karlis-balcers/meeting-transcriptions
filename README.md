@@ -83,7 +83,7 @@ Each meeting writes a Markdown transcript, a separate `-stats.json` file and upd
 ### Questions and live answers
 
 - **By default**, the app finds spoken questions using punctuation and common English question openings. It shows a nearby reply or an earlier keyword match. Typed questions search the transcript for matching statements. These are quotes that may help answer a question.
-- **For generated replies**, enable **Settings → AI answers to questions** before recording. Choose an AI provider and set **Auto-answer** for others, yourself, everyone or **Typed only**. Automatic drafts appear below the question in the transcript and in **Questions**. Typed questions work during and after a meeting.
+- **For generated replies**, enable **Settings → AI answers to questions** before recording. Choose an AI provider and set **Auto-answer** for others, yourself, everyone or **Typed only**. Up to four automatic drafts can run at once. Additional questions wait for an available worker. Drafts appear below their question in the transcript and in **Questions**. Typed questions work during and after a meeting.
 - **Privacy** — The answer service receives the question, recent transcript lines, configured context and, for typed questions, a matching earlier excerpt if available. Typed questions and drafts stay out of the saved and copied transcript, statistics and profiles. They clear on reset, a new meeting or exit. The demo uses local matches only. Suggestions can be wrong or unavailable if the server is busy.
 
 ### Using Codex CLI
@@ -91,6 +91,7 @@ Each meeting writes a Markdown transcript, a separate `-stats.json` file and upd
 1. If needed, [install Codex CLI](https://developers.openai.com/codex/cli/) and run `codex login` in a terminal.
 2. Under **Settings → Optional insights**, enable **AI answers to questions** or **Live checks**. Choose **Codex CLI**. The app detects the executable on your PATH and in common desktop install locations. Use **Check again** after installing.
 3. Pick **Model**, choose a **Reasoning** level offered by that model and save. You can also leave both at their defaults. Each feature remembers its own choices. Try **low** for faster replies when available.
+4. Codex answers use live web search and the apps, plugins and MCP servers enabled in your Codex CLI setup by default. Under **AI answers to questions**, use **Allow web search** or **Use connected Codex apps and plugins** to turn either source off. Lookups may send parts of the question or transcript to search or connected services. Codex needs a working connection and permission to read each source.
 
 The app runs [Codex in headless mode](https://developers.openai.com/codex/noninteractive/) with your existing sign-in. You don't need a server URL or a key in the app. Each request runs in a temporary directory with a read-only sandbox and ephemeral session. The app sends meeting text through standard input and uses the final reply.
 
