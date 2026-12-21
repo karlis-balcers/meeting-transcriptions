@@ -38,6 +38,7 @@ pub struct Settings {
     pub languages: String,
     pub keywords: String,
     pub auto_start: bool,
+    pub check_for_updates: bool,
     pub minimize_on_record: bool,
     pub teams_window_name: String,
     pub output_dir: String,
@@ -96,6 +97,7 @@ impl Default for Settings {
         Self {
             your_name:"Me".into(), remote_speaker_name:"Remote".into(),
             languages:"auto".into(), keywords:String::new(), auto_start:false, minimize_on_record:false,
+            check_for_updates:true,
             teams_window_name:"Meeting compact view*".into(),
             output_dir:docs.join("Meeting Transcriptions").to_string_lossy().into(),
             mic:true, system:true, echo_cancellation:true, input_device_name:String::new(), output_device_name:String::new(),
