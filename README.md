@@ -37,7 +37,11 @@ awk '$2 == "MeetingTranscriptions-macos-arm64.zip"' SHA256SUMS | shasum -a 256 -
 
 The checksum detects damaged or mismatched downloads. It cannot verify the publisher's identity. Windows builds are unsigned. The Mac app has an ad hoc signature and hasn't been notarized. If macOS can't verify the developer, [Apple's first-launch guide](https://support.apple.com/en-us/102445) explains the **Open Anyway** option in **System Settings → Privacy & Security**. Use it only if you trust the release and the checksum matches. Stop if your system reports damage or malware.
 
-To update, quit the old app and replace the entire extracted folder or app bundle. Settings and saved meetings are stored separately.
+Packaged apps keep the first launch offline. On later launches they check GitHub for a newer stable release in the background. The check sends no audio, transcript or settings. To turn it off, clear **Settings → Updates → Check for updates on startup** and click **Save**. You can still check manually from **… → Updates**.
+
+When an update is available, click the notice to see the version and download size. Choose **Download update** to fetch the ZIP, including both speech models. The app verifies the size and SHA-256 against the GitHub release before unpacking it. On Mac it also checks the app signature. Finish your recording and wait for saves to complete, then choose **Restart and install**. Each install keeps a backup in a `MeetingTranscriptions-previous-…` folder next to the app. You can remove the backup once the new version works.
+
+If you don't see **Updates** or the app folder isn't writable, quit the app and replace the extracted folder or app bundle manually using the verified ZIP. Settings and saved meetings are stored separately.
 
 ## Start a meeting
 

@@ -13,6 +13,7 @@ mod store;
 #[cfg(any(windows, test))]
 mod teams;
 mod ui;
+mod updates;
 
 use anyhow::{Context, Result, bail, ensure};
 use std::path::PathBuf;

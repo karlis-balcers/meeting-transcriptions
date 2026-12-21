@@ -94,6 +94,7 @@ fn configure(ctx: &Context) {
 }
 
 enum Background {
+    Update(update_screen::Status),
     Devices(Result<Devices>),
     Progress(u64),
     Model(speech::LocalModel, Result<Speech>),
@@ -195,6 +196,8 @@ enum Shutdown {
 
 struct App {
     settings: Settings,
+    update: update_screen::Status,
+    updates_open: bool,
     draft: Option<Settings>,
     providers: preferences::Providers,
     audio_open: bool,
@@ -237,6 +240,8 @@ impl App {
         let auto = settings.auto_start;
         let mut app = Self {
             settings,
+            update: Default::default(),
+            updates_open: false,
             auto,
             minimize: false,
             moving_window: false,
@@ -269,6 +274,13 @@ impl App {
         } else {
             app.rescan();
             app.load(false);
+            if !app.config_error
+                && app.settings.check_for_updates
+                && crate::updates::packaged()
+                && crate::updates::startup(&settings::home())
+            {
+                app.check_updates();
+            }
         }
         app
     }
@@ -404,8 +416,17 @@ impl App {
     }
 
     fn process(&mut self) {
+        self.update.poll();
         while let Ok(event) = self.background.1.try_recv() {
             match event {
+                Background::Update(status) => {
+                    if matches!(self.update, update_screen::Status::Installing)
+                        && matches!(status, update_screen::Status::Failed(_))
+                    {
+                        self.load(false);
+                    }
+                    self.update = status;
+                }
                 Background::Devices(r) => {
                     self.scanning = false;
                     match r {
@@ -579,6 +600,7 @@ impl App {
 
 mod components;
 mod screens;
+mod update_screen;
 
 impl eframe::App for App {
     #[cfg(windows)]
@@ -609,7 +631,19 @@ impl eframe::App for App {
             return;
         }
         self.process();
+        if matches!(self.update, update_screen::Status::Installed) {
+            self.quit(ctx);
+            return;
+        }
         let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if matches!(self.update, update_screen::Status::Installing) {
+            if close_requested {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
+            self.draw(ctx);
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
         if close_requested {
             if self.shutdown == Shutdown::Quit {
                 return;
@@ -641,6 +675,7 @@ impl eframe::App for App {
             && self.auto
             && self.commands.is_none()
             && self.draft.is_none()
+            && !self.updates_open
             && !self.audio_open
             && self.profiles.is_none()
             && (!self.settings.local() || self.local.is_some())
@@ -703,7 +738,11 @@ impl eframe::App for App {
                 200
             };
             ctx.request_repaint_after(Duration::from_millis(interval));
-        } else if self.scanning || self.profiles.is_some() || self.view.waiting() {
+        } else if self.scanning
+            || self.profiles.is_some()
+            || self.view.waiting()
+            || self.update.busy()
+        {
             ctx.request_repaint_after(Duration::from_millis(160));
         }
     }

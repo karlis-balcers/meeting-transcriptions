@@ -479,3 +479,51 @@ fn setup_names_the_local_model_and_ignores_stale_loads() {
     app.process();
     assert!(app.ready() && app.error.is_empty() && !app.loading);
 }
+
+#[test]
+fn updates_stay_out_of_meetings_and_work_in_the_minimum_window() {
+    use update_screen::Status;
+
+    let ctx = Context::default();
+    configure(&ctx);
+    let mut app = App::new(true, None);
+    wait(&mut app, |a| !a.view.lines.is_empty());
+    assert!(matches!(app.update, Status::Idle));
+    app.update = Status::Available(crate::updates::tests::sample());
+    let labels = render(&mut app, &ctx, vec![]);
+    assert!(!app.can_install());
+    assert!(!labels.iter().any(|s| s.contains("Update available")));
+    app.stop();
+    assert!(!app.can_install());
+    wait(&mut app, |a| a.saving.is_empty());
+    assert!(app.can_install());
+    let labels = render(&mut app, &ctx, vec![]);
+    assert!(labels.iter().any(|s| s.contains("Update available")));
+    assert!(labels.iter().any(|s| s == "Stats"));
+    app.view = View::default();
+    app.settings.transcribe_api = "openai".into();
+    let labels = render(&mut app, &ctx, vec![]);
+    for label in ["Start recording", "Later", "Settings"] {
+        assert!(labels.iter().any(|s| s == label), "{labels:?}");
+    }
+    app.updates_open = true;
+    app.update = Status::Downloading(crate::updates::tests::finished_download());
+    app.process();
+    assert!(matches!(app.update, Status::Ready(_)));
+    let labels = render(&mut app, &ctx, vec![]);
+    assert!(
+        labels.iter().any(|s| s == "Restart and install"),
+        "{labels:?}"
+    );
+    app.update = Status::Failed("Could not reach GitHub.".into());
+    let labels = render(&mut app, &ctx, vec![]);
+    assert!(labels.iter().any(|s| s == "Check GitHub for updates"));
+    assert!(app.error.is_empty());
+    app.update = Status::Installing;
+    let escape = || vec![press(egui::Key::Escape, egui::Modifiers::NONE)];
+    render(&mut app, &ctx, escape());
+    assert!(app.updates_open);
+    app.update = Status::Idle;
+    render(&mut app, &ctx, escape());
+    assert!(!app.updates_open);
+}

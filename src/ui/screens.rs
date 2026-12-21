@@ -38,10 +38,16 @@ impl App {
         if ctx.input(|i| i.viewport().minimized == Some(true)) && self.shutdown == Shutdown::Idle {
             return;
         }
-        let options = self.draft.is_some() || self.profiles.is_some() || self.audio_open;
+        let options =
+            self.draft.is_some() || self.profiles.is_some() || self.audio_open || self.updates_open;
         let meeting = self.view.path.is_some();
         let recording = self.commands.is_some();
-        if options && self.shutdown == Shutdown::Idle && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        let installing = matches!(self.update, update_screen::Status::Installing);
+        if options
+            && !installing
+            && self.shutdown == Shutdown::Idle
+            && ctx.input(|i| i.key_pressed(Key::Escape))
+        {
             self.close_options();
             ctx.request_repaint();
             return;
@@ -96,7 +102,7 @@ impl App {
                     .inner_margin(Margin::symmetric(pad, 10)),
             )
             .show(ctx, |ui| {
-                if self.shutdown != Shutdown::Idle {
+                if self.shutdown != Shutdown::Idle || installing {
                     ui.disable();
                 }
                 if options {
@@ -104,6 +110,9 @@ impl App {
                     return;
                 }
                 self.header(ui);
+                if !recording && self.saving.is_empty() {
+                    self.update_notice(ui);
+                }
                 if !meeting || self.view.path.is_none() {
                     self.ready_screen(ui);
                     return;
@@ -195,6 +204,10 @@ impl App {
                         }
                         if ui.button("Settings").clicked() {
                             self.draft = Some(self.settings.clone());
+                            ui.close();
+                        }
+                        if ui.button("Updates").clicked() {
+                            self.updates_open = true;
                             ui.close();
                         }
                         if ui.button("Speaker profiles").clicked() {
@@ -777,6 +790,7 @@ impl App {
     }
 
     fn close_options(&mut self) {
+        self.updates_open = false;
         self.audio_open = false;
         self.draft = None;
         self.providers = Default::default();
@@ -786,7 +800,9 @@ impl App {
 
     fn options(&mut self, ui: &mut Ui) {
         let editing = self.draft.is_some();
-        let title = if self.audio_open {
+        let title = if self.updates_open {
+            "Updates"
+        } else if self.audio_open {
             "Audio"
         } else if editing {
             "Settings"
@@ -820,7 +836,9 @@ impl App {
             .id_salt(title)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if let Some(draft) = self.draft.as_mut() {
+                if self.updates_open {
+                    self.update_screen(ui);
+                } else if let Some(draft) = self.draft.as_mut() {
                     preferences::show(ui, draft, &mut self.providers);
                 } else if self.audio_open {
                     self.audio_sources(ui);

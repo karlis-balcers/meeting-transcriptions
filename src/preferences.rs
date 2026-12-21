@@ -441,6 +441,9 @@ pub fn show(ui: &mut Ui, s: &mut Settings, providers: &mut Providers) {
         });
     }
     ui.separator();
+    ui.label(RichText::new("Updates").strong().size(17.).color(ACCENT));
+    ui.checkbox(&mut s.check_for_updates, "Check for updates on startup");
+    ui.colored_label(MUTED, "After the first launch, check GitHub for new releases. Use … → Updates to check manually or install an update.");
     ui.colored_label(
         MUTED,
         concat!("Meeting Transcriptions v", env!("CARGO_PKG_VERSION")),
