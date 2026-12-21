@@ -32,10 +32,16 @@ pub(super) fn extract(zip: &Path, work: &Path) -> Result<()> {
     let status = {
         use std::os::windows::process::CommandExt;
         let system = std::env::var_os("SystemRoot").context("Missing Windows folder.")?;
+        // Some versions of Expand-Archive call an overwrite overload that
+        // Windows PowerShell's .NET Framework lacks. Staging needs no overwrite.
+        let extract = r#"
+            $ErrorActionPreference = 'Stop'
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($env:MT_ZIP, $env:MT_STAGE)
+        "#;
         Command::new(Path::new(&system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
             .creation_flags(0x08000000) // CREATE_NO_WINDOW
-            .args(["-NoProfile", "-NonInteractive", "-Command",
-                "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; Expand-Archive -LiteralPath $env:MT_ZIP -DestinationPath $env:MT_STAGE"])
+            .args(["-NoProfile", "-NonInteractive", "-Command", extract])
             .env("MT_ZIP", zip)
             .env("MT_STAGE", work)
             .status()?
