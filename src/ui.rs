@@ -116,6 +116,7 @@ struct View {
     start: Option<Instant>,
     duration: u64,
     levels: [f32; 2],
+    routes: [audio::Route; 2],
     transcribing: bool,
     drafts: [Option<(String, String)>; 2],
     path: Option<PathBuf>,
@@ -483,6 +484,9 @@ impl App {
                         ..View::default()
                     };
                     self.pending = None;
+                }
+                Event::Routes(id, routes) if view.id == id && self.commands.is_some() => {
+                    view.routes = routes;
                 }
                 Event::Levels(id, levels, title) if view.id == id && self.commands.is_some() => {
                     view.levels = levels;

@@ -1,8 +1,8 @@
 use crate::{settings::Settings, speech::RATE};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail};
 use cpal::{
     Device, SampleFormat, Stream,
-    traits::{DeviceTrait, HostTrait, StreamTrait},
+    traits::{DeviceTrait, HostTrait},
 };
 use crossbeam_channel::Sender;
 use std::{
@@ -14,11 +14,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod routes;
+pub use routes::{Route, open};
+
 pub const MIC: usize = 0;
 pub const SYSTEM: usize = 1;
 
 pub enum Input {
-    Frame(usize, u32, Vec<f32>, Instant),
+    Frame(usize, u64, u32, Vec<f32>, Instant),
+    Route(usize, u64, Route),
     Fault(String),
     #[cfg(any(windows, all(test, target_os = "macos")))]
     Speaker {
@@ -62,44 +66,28 @@ pub fn devices() -> Result<Devices> {
     })
 }
 
-pub fn open(s: &Settings, tx: &Sender<Input>) -> Result<Vec<Stream>> {
-    let host = cpal::default_host();
-    let mut streams = vec![];
-    if s.mic {
-        let d = if s.input_device_name.is_empty() {
-            host.default_input_device()
-        } else {
-            host.input_devices()?
-                .find(|d| label(d).as_ref() == Some(&s.input_device_name))
+fn error_callback(failed: Arc<AtomicBool>, lost: Sender<()>) -> impl FnMut(cpal::Error) {
+    move |err| {
+        // DeviceChanged means the backend has already rerouted the stream.
+        if !matches!(
+            err.kind(),
+            cpal::ErrorKind::Xrun
+                | cpal::ErrorKind::RealtimeDenied
+                | cpal::ErrorKind::DeviceChanged
+        ) && !failed.swap(true, Ordering::Relaxed)
+        {
+            let _ = lost.try_send(());
         }
-        .context("Microphone unavailable. Choose another device or disable the mic.")?;
-        streams.push(
-            stream(d, MIC, tx).context(
-                "Cannot open microphone. Check microphone permission and input selection.",
-            )?,
-        );
     }
-    if s.system {
-        let d = if s.output_device_name.is_empty() {
-            host.default_output_device()
-        } else {
-            host.output_devices()?
-                .find(|d| label(d).as_ref() == Some(&s.output_device_name))
-        }
-        .context("Playback device unavailable. Choose another output or disable system audio.")?;
-        ensure!(
-            valid_output(&d),
-            "This Mac device has a shared input and output. Choose a separate playback device or disable system audio."
-        );
-        streams.push(stream(d,SYSTEM,tx).context("Cannot capture system audio. Check system audio recording permission or choose mic only.")?);
-    }
-    for stream in &streams {
-        stream.play()?;
-    }
-    Ok(streams)
 }
 
-fn stream(device: Device, source: usize, tx: &Sender<Input>) -> Result<Stream> {
+fn stream(
+    device: Device,
+    source: usize,
+    generation: u64,
+    tx: &Sender<Input>,
+    lost: Sender<()>,
+) -> Result<Stream> {
     let config = if source == MIC {
         device.default_input_config()?
     } else {
@@ -108,18 +96,8 @@ fn stream(device: Device, source: usize, tx: &Sender<Input>) -> Result<Stream> {
     let rate = config.sample_rate();
     let channels = config.channels() as usize;
     let data_tx = tx.clone();
-    let error_tx = tx.clone();
     let failed = Arc::new(AtomicBool::new(false));
-    let err_flag = failed.clone();
-    let on_error = move |err: cpal::Error| {
-        if !matches!(
-            err.kind(),
-            cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied
-        ) && !err_flag.swap(true, Ordering::Relaxed)
-        {
-            let _ = error_tx.send(Input::Fault(format!("Audio device error: {err}")));
-        }
-    };
+    let on_error = error_callback(failed.clone(), lost);
     macro_rules! build {
         ($sample:ty) => {{
             device.build_input_stream(
@@ -148,10 +126,10 @@ fn stream(device: Device, source: usize, tx: &Sender<Input>) -> Result<Stream> {
                                 / channels as f32
                         })
                         .collect();
-                    let _ = data_tx.send(Input::Frame(source, rate, mono, at));
+                    let _ = data_tx.send(Input::Frame(source, generation, rate, mono, at));
                 },
                 on_error,
-                None,
+                Some(Duration::from_secs(2)),
             )?
         }};
     }

@@ -246,6 +246,43 @@ fn minimum_window_keeps_controls_and_keyboard_questions_usable() {
 }
 
 #[test]
+fn reconnecting_status_is_temporary_and_keeps_stop_visible() {
+    use audio::Route::{Fallback, Reconnecting, Selected};
+    let ctx = Context::default();
+    configure(&ctx);
+    let mut app = App::new(true, None);
+    wait(&mut app, |a| !a.view.lines.is_empty());
+    app.view.demo = false;
+    app.view.start = Some(Instant::now() - Duration::from_secs(3600));
+    let id = app.view.id;
+    let tx = app.events.0.clone();
+    tx.send(Event::Routes(id, [Selected, Reconnecting]))
+        .unwrap();
+    tx.send(Event::Routes(id - 1, [Selected, Selected]))
+        .unwrap();
+    app.process();
+    let labels = render(&mut app, &ctx, vec![]);
+    assert!(labels.iter().any(|label| label == "Retrying"));
+    assert!(labels.iter().any(|label| label.contains("Stop")));
+    tx.send(Event::Routes(id, [Selected, Fallback])).unwrap();
+    app.process();
+    app.view.tab = Tab::Details;
+    let labels = window_frame(&mut app, &ctx, vec2(460., 440.), false);
+    assert!(
+        labels
+            .iter()
+            .any(|label| label == "System default (temporary)")
+    );
+    tx.send(Event::Routes(id, [Selected, Selected])).unwrap();
+    app.process();
+    let labels = render(&mut app, &ctx, vec![]);
+    assert!(labels.iter().any(|label| label == "Live"));
+    assert!(app.commands.is_some() && app.error.is_empty());
+    app.stop();
+    wait(&mut app, |a| a.saving.is_empty());
+}
+
+#[test]
 fn drafts_replace_each_other_and_question_fragments_stay_together() {
     let ctx = Context::default();
     configure(&ctx);
