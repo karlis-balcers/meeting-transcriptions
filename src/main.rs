@@ -66,7 +66,7 @@ fn main() -> Result<()> {
                 if speech::Filter::new(&s)?.accepts(&s, &text) {
                     println!("{text}");
                 }
-                println!("Local inference OK · {}", model.name);
+                println!("Local inference OK · {}", model.label(Some(&engine)));
                 if input.is_some() {
                     break;
                 }

@@ -5,18 +5,13 @@ use crate::settings::Settings;
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
 use reqwest::blocking::{Client, multipart};
-use std::{
-    io::Cursor,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
-use transcribe_cpp::Session;
+use std::{io::Cursor, sync::Arc, time::Duration};
 
 pub const RATE: usize = 16000;
 
 #[derive(Clone)]
 pub enum Speech {
-    Local(LocalModel, Arc<Mutex<Session>>),
+    Local(Arc<local::LocalEngine>),
     Server(Client),
 }
 
@@ -37,28 +32,17 @@ impl Speech {
 
     pub fn recognize(&self, samples: &[f32], s: &Settings) -> Result<String> {
         match self {
-            Self::Local(model, session) => {
-                let mut session = session
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("Speech engine failed"))?;
-                let result = session.run(samples, &model.options(s))?;
-                Ok(result.text.trim().to_owned())
-            }
+            Self::Local(engine) => engine.run(samples, s, false),
             Self::Server(http) => upload(http, samples, s),
         }
     }
 
     // Drafts are optional. Never upload them or wait on another recording.
     pub fn draft(&self, samples: &[f32], s: &Settings) -> Option<String> {
-        let Self::Local(model, session) = self else {
+        let Self::Local(engine) = self else {
             return None;
         };
-        let result = session
-            .try_lock()
-            .ok()?
-            .run(samples, &model.options(s))
-            .ok()?;
-        Some(result.text.trim().to_owned())
+        engine.run(samples, s, true).ok()
     }
 }
 

@@ -23,6 +23,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Install Vulkan SDK
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/ci-vulkan.ps1
       - name: Check PowerShell syntax
         if: runner.os == 'Windows'
         shell: pwsh

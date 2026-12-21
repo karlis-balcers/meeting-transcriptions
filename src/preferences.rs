@@ -296,7 +296,12 @@ fn provider(ui: &mut Ui, s: &mut Settings, answer: bool, providers: &mut Provide
     }
 }
 
-pub fn show(ui: &mut Ui, s: &mut Settings, providers: &mut Providers) {
+pub fn show(
+    ui: &mut Ui,
+    s: &mut Settings,
+    providers: &mut Providers,
+    local: Option<&crate::speech::Speech>,
+) {
     ui.spacing_mut().item_spacing.y = 9.;
     ui.spacing_mut().slider_width = (ui.available_width() - 230.).clamp(50., 110.);
     ui.label(RichText::new("Recording").strong().size(17.).color(ACCENT));
@@ -337,6 +342,9 @@ pub fn show(ui: &mut Ui, s: &mut Settings, providers: &mut Providers) {
         ui.selectable_value(&mut s.transcribe_api, "openai".into(), "OpenAI compatible");
     });
     if let Some(model) = s.local_model() {
+        ui.colored_label(MUTED, model.label(local)).on_hover_text(
+            "Automatically uses a compatible GPU when available, otherwise the CPU.",
+        );
         if model == crate::speech::PARAKEET {
             ui.label("Parakeet Ultra automatically detects 25 European languages, including English and Latvian. For other languages, enter a code above to use Whisper Base.");
         } else {
@@ -345,7 +353,7 @@ pub fn show(ui: &mut Ui, s: &mut Settings, providers: &mut Providers) {
             );
         }
         ui.checkbox(&mut s.live_drafts, "Show live drafts while speaking")
-            .on_hover_text("Refreshes provisional text on this device about once a second. Uses more CPU. Only final text is saved.");
+            .on_hover_text("Refreshes provisional text on this device about once a second. Uses more processing power. Only final text is saved.");
     } else {
         ui.colored_label(
             egui::Color32::LIGHT_YELLOW,
