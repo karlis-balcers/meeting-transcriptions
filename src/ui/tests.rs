@@ -68,6 +68,8 @@ fn closing_offers_to_keep_recording_drain_or_quit_with_work_pending() {
                 .unwrap()
                 .events
                 .push(ViewportEvent::Close);
+            // A native close during a drag must still reach the quit dialog.
+            app.prepare_window(&mut input, true);
         }
         ctx.run(input, |ctx| {
             app.update(ctx, &mut eframe::Frame::_new_kittest())
@@ -140,6 +142,10 @@ fn render(app: &mut App, ctx: &Context, events: Vec<egui::Event>) -> Vec<String>
         },
         |ctx| app.draw(ctx),
     );
+    visible_text(out, area)
+}
+
+fn visible_text(out: egui::FullOutput, area: egui::Rect) -> Vec<String> {
     out.shapes
         .into_iter()
         .filter_map(|s| {
@@ -296,8 +302,71 @@ fn drafts_replace_each_other_and_question_fragments_stay_together() {
     assert!(app.view.drafts.iter().all(Option::is_none));
 }
 
+fn window_frame(app: &mut App, ctx: &Context, size: Vec2, moving: bool) -> Vec<String> {
+    use eframe::App as _;
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        ..Default::default()
+    };
+    app.prepare_window(&mut input, moving);
+    let out = ctx.run(input, |ctx| {
+        app.update(ctx, &mut eframe::Frame::_new_kittest())
+    });
+    if moving {
+        assert!(
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay < Duration::from_secs(1)
+        );
+    }
+    visible_text(out, ctx.content_rect())
+}
+
 #[test]
-fn long_transcript_follows_latest_then_jumps_back_to_a_quote() {
+fn native_move_and_resize_defer_live_updates_until_release() {
+    let ctx = Context::default();
+    configure(&ctx);
+    let mut app = App::new(true, None);
+    wait(&mut app, |a| !a.view.lines.is_empty());
+    let initial = vec2(460., 440.);
+    let final_size = vec2(610., 350.);
+    let before = window_frame(&mut app, &ctx, initial, false);
+    let width = app.view.width;
+    let id = app.view.id;
+    app.events
+        .0
+        .send(Event::Line(
+            id,
+            Line {
+                id: 500,
+                name: "Robin".into(),
+                at: 500.,
+                text: "Arrived while dragging.".into(),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    app.events
+        .0
+        .send(Event::Draft(
+            id,
+            audio::SYSTEM,
+            Some(("Robin".into(), "Next thought".into())),
+        ))
+        .unwrap();
+    for size in [initial, vec2(340., 210.), final_size] {
+        assert_eq!(window_frame(&mut app, &ctx, size, true), before);
+        assert_eq!(app.view.width, width);
+        assert!(app.commands.is_some());
+    }
+    let after = window_frame(&mut app, &ctx, final_size, false);
+    assert!(app.view.width > width);
+    assert!(after.iter().any(|s| s == "Arrived while dragging."));
+    assert!(after.iter().any(|s| s == "Next thought"));
+    app.stop();
+    wait(&mut app, |a| a.saving.is_empty());
+}
+
+#[test]
+fn long_transcript_keeps_latest_or_selected_quote_visible_across_resizes() {
     let ctx = Context::default();
     configure(&ctx);
     let mut app = App::new(true, None);
@@ -307,21 +376,29 @@ fn long_transcript_follows_latest_then_jumps_back_to_a_quote() {
             id,
             name: "Someone with a particularly long name that needs truncating".into(),
             at: id as f64,
-            text: format!("Line number {id}"),
+            text: format!("Line number {id} with enough text to wrap at narrow widths."),
             ..Default::default()
         });
     }
-    for _ in 0..3 {
-        render(&mut app, &ctx, vec![]);
-    }
-    let labels = render(&mut app, &ctx, vec![]);
-    assert!(labels.iter().any(|l| l == "Line number 250"), "{labels:?}");
+    let check = |app: &mut App, size, moving, number| {
+        let labels = window_frame(app, &ctx, size, moving);
+        let expected = format!("Line number {number} ");
+        assert!(
+            labels.iter().any(|l| l.starts_with(&expected)),
+            "{labels:?}"
+        );
+    };
+    let narrow = vec2(340., 210.);
+    let wide = vec2(700., 420.);
+    check(&mut app, narrow, false, 250);
+    check(&mut app, wide, true, 250);
+    check(&mut app, wide, false, 250);
     app.view.locate = Some(54);
-    for _ in 0..3 {
-        render(&mut app, &ctx, vec![]);
-    }
-    let labels = render(&mut app, &ctx, vec![]);
-    assert!(labels.iter().any(|l| l == "Line number 54"), "{labels:?}");
+    check(&mut app, wide, false, 54);
+    check(&mut app, narrow, true, 54);
+    check(&mut app, narrow, false, 54);
+    check(&mut app, wide, true, 54);
+    check(&mut app, wide, false, 54);
     app.stop();
     wait(&mut app, |a| a.saving.is_empty());
 }

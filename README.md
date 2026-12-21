@@ -59,6 +59,8 @@ Leave **Settings → Transcription → On device** selected. The audio panel sho
 
 The app opens at 460 × 440 and resizes down to 340 × 210. Minimize it normally or enable **Settings → Minimize when recording starts**. Recording and saving continue in the background. If you close the window during a recording or while a transcript is saving, choose **Finish and quit** to stop recording and save the remaining transcription, **Quit now** to discard unfinished transcription and keep saved text, or **Keep open** to continue.
 
+On Windows, the display holds still while you move or resize the window. Recording, transcription and saving continue. When you release the window, the transcript catches up or keeps your place if you scrolled back.
+
 | Control | Effect |
 | --- | --- |
 | **Transcript** | Joins unfinished phrases from the same speaker and audio source across gaps of up to 1.5 seconds. Punctuation and longer pauses start a new line. The copy icon and saved transcript use the same grouping. Scroll up to read earlier speech and return to the bottom to follow along. |

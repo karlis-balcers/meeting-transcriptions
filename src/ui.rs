@@ -121,6 +121,8 @@ struct View {
     lines: Vec<Line>,
     heights: HashMap<usize, (usize, bool, f32)>,
     width: f32,
+    // First visible turn and its position relative to the top when reading back.
+    scroll_anchor: Option<(usize, f32)>,
     locate: Option<usize>,
     scroll_questions: bool,
     stats: Option<Stats>,
@@ -204,6 +206,7 @@ struct App {
     downloading: Option<u64>,
     auto: bool,
     minimize: bool,
+    moving_window: bool,
     commands: Option<Sender<Input>>,
     events: (Sender<Event>, Receiver<Event>),
     background: (Sender<Background>, Receiver<Background>),
@@ -236,6 +239,7 @@ impl App {
             settings,
             auto,
             minimize: false,
+            moving_window: false,
             config_error: !error.is_empty(),
             error,
             devices: Devices::default(),
@@ -384,6 +388,21 @@ impl App {
         self.view.levels = [0.; 2];
         self.view.start = None;
     }
+
+    #[cfg(any(windows, test))]
+    fn prepare_window(&mut self, input: &mut egui::RawInput, moving: bool) {
+        self.moving_window = moving
+            && self.view.path.is_some()
+            && self.shutdown == Shutdown::Idle
+            && !input.viewport().close_requested()
+            && input.viewport().minimized != Some(true);
+        if self.moving_window {
+            // Windows can repaint synchronously on every resize. Keep egui's
+            // previous layout size while the native window follows the pointer.
+            input.screen_rect = None;
+        }
+    }
+
     fn process(&mut self) {
         while let Ok(event) = self.background.1.try_recv() {
             match event {
@@ -561,7 +580,33 @@ mod components;
 mod screens;
 
 impl eframe::App for App {
+    #[cfg(windows)]
+    fn raw_input_hook(&mut self, _: &Context, input: &mut egui::RawInput) {
+        use windows::Win32::{
+            System::Threading::GetCurrentThreadId,
+            UI::WindowsAndMessaging::{GUI_INMOVESIZE, GUITHREADINFO, GetGUIThreadInfo},
+        };
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: query only our UI thread with a correctly sized writable buffer.
+        let ok = unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut info) }.is_ok();
+        self.prepare_window(input, ok && info.flags.contains(GUI_INMOVESIZE));
+    }
+
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        BG.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        if self.moving_window {
+            // Only defer consuming UI events. Capture, recognition and saving
+            // continue on their workers. Recheck even if no final resize arrives.
+            self.draw(ctx);
+            ctx.request_repaint_after(Duration::from_millis(80));
+            return;
+        }
         self.process();
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if close_requested {
