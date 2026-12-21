@@ -1,5 +1,5 @@
 use crate::{
-    audio::{self, Clip, Gate, Input, MIC, SYSTEM},
+    audio::{self, Clip, Gate, Input, MIC, Route, SYSTEM},
     echo::{Echo, TAIL},
     insights,
     settings::Settings,
@@ -19,6 +19,7 @@ use std::{
 
 pub enum Event {
     Started(u64, PathBuf),
+    Routes(u64, [Route; 2]),
     Levels(u64, [f32; 2], String),
     Transcribing(u64, bool),
     Draft(u64, usize, Option<(String, String)>),
@@ -57,6 +58,7 @@ pub fn start(
     let (tx, rx) = unbounded();
     let callback = tx.clone();
     thread::spawn(move || {
+        let (_keep, stop) = bounded::<()>(0);
         let start = || -> Result<_> {
             s.validate()?;
             Filter::new(&s)?;
@@ -72,28 +74,23 @@ pub fn start(
                 speech,
                 events: events.clone(),
             };
-            let streams = if demo {
-                vec![]
-            } else {
-                audio::open(&engine.settings, &callback)?
-            };
+            if !demo {
+                audio::open(&engine.settings, &callback, &stop)?;
+            }
             let active = engine.begin(id)?;
-            Ok((engine, streams, active))
+            Ok((engine, active))
         };
         match start() {
             Err(e) => {
                 let _ = events.send(Event::Done(id, Err(e)));
             }
-            Ok((engine, streams, active)) => {
-                #[cfg(windows)]
-                let (_keep, stop) = bounded::<()>(0);
+            Ok((engine, active)) => {
                 #[cfg(windows)]
                 if !demo && engine.settings.system && !engine.settings.teams_window_name.is_empty()
                 {
                     crate::teams::watch(callback, stop, engine.settings.teams_window_name.clone());
                 }
                 engine.capture(rx, active, demo);
-                drop(streams);
             }
         }
     });
@@ -150,14 +147,38 @@ impl Active {
         result
     }
 
-    fn flush_mic(&mut self, s: &Settings) -> Result<()> {
-        // Deliver the last delayed microphone samples to the old meeting.
+    fn drain_mic(&mut self, s: &Settings) {
         if let Some(echo) = &mut self.echo {
             self.gates[MIC].drain(self.since.elapsed().as_secs_f64(), s, TAIL, |frame| {
                 echo.capture(frame)
             });
         }
+    }
+
+    fn flush_mic(&mut self, s: &Settings) -> Result<()> {
+        self.drain_mic(s);
         self.flush(MIC)
+    }
+
+    fn change_device(&mut self, src: usize, s: &Settings) -> Result<()> {
+        // Drain the old echo path even for a playback change, but keep the
+        // unaffected source's speech and the meeting's speaker tracking.
+        if self.echo.is_some() {
+            self.drain_mic(s);
+            self.echo = Some(Echo::new());
+        }
+        if src == SYSTEM {
+            self.release_playback(f64::INFINITY, s)?;
+        }
+        if src == SYSTEM || self.echo.is_none() {
+            self.gates[src].drain(self.since.elapsed().as_secs_f64(), s, 0, |_| {});
+        }
+        self.flush(src)?;
+        // A new sample rate cannot inherit fractional resampler state.
+        let hold = self.gates[src].hold_for_teams;
+        self.gates[src] = Gate::default();
+        self.gates[src].hold_for_teams = hold;
+        Ok(())
     }
 
     fn flush(&mut self, source: usize) -> Result<()> {
@@ -279,6 +300,8 @@ impl Engine {
         let s = &self.settings;
         let drafts = s.live_drafts && matches!(self.speech, Some(Speech::Local(..)));
         let mut muted = false;
+        let mut routes = [Route::Selected; 2];
+        let mut generations = [0; 2];
         let mut tick = Instant::now();
         let mut sample_index = 0;
 
@@ -287,8 +310,20 @@ impl Engine {
                 // Audio and controls share a FIFO. A reset is an ordered boundary,
                 // even if callbacks are running while the button is pressed.
                 match rx.recv_timeout(Duration::from_millis(40)) {
-                    Ok(Input::Frame(src, rate, data, at)) if src != MIC || !muted => {
+                    Ok(Input::Frame(src, generation, rate, data, at))
+                        if generations[src] == generation
+                            && routes[src] != Route::Reconnecting
+                            && (src != MIC || !muted) =>
+                    {
                         active.push(src, rate, &data, at, s)?;
+                    }
+                    Ok(Input::Route(src, generation, route)) => {
+                        if routes[src] != Route::Reconnecting {
+                            active.change_device(src, s)?;
+                        }
+                        generations[src] = generation;
+                        routes[src] = route;
+                        let _ = self.events.send(Event::Routes(active.id, routes));
                     }
                     Ok(Input::Reset(id)) => {
                         let next = match self.begin(id) {
@@ -302,6 +337,7 @@ impl Engine {
                         active.speakers[SYSTEM] = previous.speakers[SYSTEM].clone();
                         active.gates[SYSTEM].hold_for_teams = previous.gates[SYSTEM].hold_for_teams;
                         active.title = previous.title.clone();
+                        let _ = self.events.send(Event::Routes(active.id, routes));
                         previous.finish(&self.events, s);
                         sample_index = 0;
                     }
@@ -883,6 +919,41 @@ mod tests {
     }
 
     #[test]
+    fn playback_change_releases_held_speech_and_preserves_the_mic_and_speaker() {
+        let s = Settings::default();
+        let (mut active, work) = teams_call();
+        active.echo = Some(Echo::new());
+        let at = active.since + Duration::from_secs(1);
+        // Keep the delayed mic distinct from playback, including the last
+        // 60 ms still in the echo filter when the output device changes.
+        let voice: Vec<_> = (0..RATE / 2)
+            .map(|i| 0.3 * (i as f32 * 0.17).sin())
+            .collect();
+        active.push(MIC, 16000, &voice, at, &s).unwrap();
+        active
+            .push(SYSTEM, 48000, &vec![0.2; 24000], at, &s)
+            .unwrap();
+        active.change_device(SYSTEM, &s).unwrap();
+        assert!(active.gates[SYSTEM].hold_for_teams);
+        let Work::Audio(held) = work.try_recv().unwrap() else {
+            panic!("Missing playback")
+        };
+        assert_eq!(held.speaker, "First");
+        assert_eq!(held.duration, 0.5);
+        assert!(work.is_empty());
+        active
+            .push(MIC, 16000, &voice, at + Duration::from_millis(500), &s)
+            .unwrap();
+        active.split(&s).unwrap();
+        let Work::Audio(mic) = work.try_recv().unwrap() else {
+            panic!("Missing microphone")
+        };
+        assert_eq!(mic.source, MIC);
+        assert_eq!(mic.duration, 1.);
+        assert!(work.is_empty());
+    }
+
+    #[test]
     fn teams_handoff_counts_from_first_highlight_even_with_slow_confirmation() {
         let s = Settings::default();
         let (mut active, work) = teams_call();
@@ -1069,6 +1140,119 @@ mod tests {
     }
 
     #[test]
+    fn device_changes_submit_old_and_new_audio_in_the_same_meeting_before_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = Settings {
+            output_dir: dir.path().to_str().unwrap().into(),
+            transcribe_api: "openai".into(),
+            transcribe_base_url: format!("http://{}/v1", server.local_addr().unwrap()),
+            transcribe_api_key_env: String::new(),
+            ..Default::default()
+        };
+        let service = thread::spawn(move || {
+            for (level, response) in [
+                (0.1, "First words."),
+                (0.2, "Still here."),
+                (0.3, "Temporary mic."),
+                (0.4, "Back again."),
+            ] {
+                let (mut socket, _) = server.accept().unwrap();
+                let buf = read_request(&mut socket);
+                let start = buf.windows(4).position(|w| w == b"RIFF").unwrap();
+                let mut wav = hound::WavReader::new(&buf[start..]).unwrap();
+                assert_eq!(wav.spec().sample_rate, RATE as u32);
+                let samples: Vec<_> = wav
+                    .samples::<i16>()
+                    .map(Result::unwrap)
+                    .filter(|v| *v != 0)
+                    .collect();
+                assert_eq!(samples.len(), RATE / 2);
+                assert!(
+                    samples
+                        .iter()
+                        .all(|v| (*v - (level * 32767.) as i16).abs() <= 1)
+                );
+                let body = format!(r#"{{"text":"{response}"}}"#);
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        let (events, rx) = unbounded();
+        let engine = Engine {
+            events,
+            speech: Some(Speech::server(&s).unwrap()),
+            settings: Arc::new(s),
+        };
+        let (input, frames) = unbounded();
+        let active = engine.begin(1).unwrap();
+        let since = active.since;
+        let worker = thread::spawn(move || engine.capture(frames, active, false));
+        let send = |src, generation, rate: u32, level, end| {
+            let mut data = vec![level; rate as usize / 2];
+            if rate == 44100 {
+                // Leave fractional resampler state above the next device rate.
+                data.extend([0.; 2]);
+            } else if src == SYSTEM || generation == 2 {
+                data.extend(vec![0.; rate as usize]);
+            }
+            input
+                .send(Input::Frame(
+                    src,
+                    generation,
+                    rate,
+                    data,
+                    since + Duration::from_secs(end),
+                ))
+                .unwrap();
+        };
+        send(MIC, 0, 44100, 0.1, 1);
+        input
+            .send(Input::Route(MIC, 0, Route::Reconnecting))
+            .unwrap();
+        send(SYSTEM, 0, 48000, 0.2, 3);
+        input.send(Input::Route(MIC, 1, Route::Fallback)).unwrap();
+        send(MIC, 0, 44100, 0.9, 4); // Late callback from the old device.
+        send(MIC, 1, 16000, 0.3, 5);
+        input.send(Input::Route(MIC, 2, Route::Selected)).unwrap();
+        send(MIC, 2, 48000, 0.4, 7);
+        let mut lines = vec![];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lines.len() < 4 {
+            match rx.recv_deadline(deadline).unwrap() {
+                Event::Line(1, line) => lines.push(line),
+                Event::Warning(_, msg) => panic!("{msg}"),
+                Event::Stopped(_) | Event::Done(..) => {
+                    panic!("Recording ended during a device change")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            lines.iter().map(|l| l.me).collect::<Vec<_>>(),
+            [true, false, true, true]
+        );
+        assert!(lines.windows(2).all(|pair| pair[0].end < pair[1].at));
+        input.send(Input::Stop).unwrap();
+        worker.join().unwrap();
+        service.join().unwrap();
+        while let Ok(event) = rx.recv_timeout(Duration::from_secs(5)) {
+            match event {
+                Event::Done(1, result) => {
+                    let file = fs::read_to_string(result.unwrap()).unwrap();
+                    for line in lines {
+                        assert_eq!(file.matches(&line.text).count(), 1);
+                    }
+                    return;
+                }
+                Event::Warning(_, msg) => panic!("{msg}"),
+                Event::Line(..) => panic!("Duplicate recognition"),
+                _ => {}
+            }
+        }
+        panic!("Meeting was not saved");
+    }
+
+    #[test]
     fn reset_keeps_capture_live_while_old_transcription_is_blocked() {
         let dir = tempfile::tempdir().unwrap();
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1104,11 +1288,22 @@ mod tests {
         let (input, frames) = unbounded();
         let first = engine.begin(1).unwrap();
         let worker = thread::spawn(move || engine.capture(frames, first, false));
-        let audio = |src| Input::Frame(src, RATE as u32, vec![0.1; RATE], Instant::now());
-        input.send(audio(MIC)).unwrap();
+        let audio = |src, generation| {
+            Input::Frame(
+                src,
+                generation,
+                RATE as u32,
+                vec![0.1; RATE],
+                Instant::now(),
+            )
+        };
+        input.send(audio(MIC, 0)).unwrap();
         input.send(Input::Split).unwrap();
         blocked.recv_timeout(Duration::from_secs(5)).unwrap();
         input.send(Input::Mute(true)).unwrap();
+        input
+            .send(Input::Route(MIC, 0, Route::Reconnecting))
+            .unwrap();
         let now = Instant::now();
         input.send(Input::Reset(2)).unwrap();
         loop {
@@ -1121,8 +1316,9 @@ mod tests {
         let latency = now.elapsed();
         assert!(latency < Duration::from_secs(1));
         println!("Reset acknowledged with blocked request in {latency:?}");
-        input.send(audio(MIC)).unwrap();
-        input.send(audio(SYSTEM)).unwrap();
+        input.send(Input::Route(MIC, 1, Route::Fallback)).unwrap();
+        input.send(audio(MIC, 1)).unwrap();
+        input.send(audio(SYSTEM, 0)).unwrap();
         input
             .send(Input::Rename("Remote".into(), "Kate".into()))
             .unwrap();

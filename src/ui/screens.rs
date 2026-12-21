@@ -140,6 +140,8 @@ impl App {
                 } else if active {
                     if self.view.demo {
                         (GOLD, "Demo")
+                    } else if self.view.routes.contains(&audio::Route::Reconnecting) {
+                        (GOLD, if narrow { "Retrying" } else { "Reconnecting" })
                     } else {
                         (RED, if narrow { "Live" } else { "Recording" })
                     }
@@ -156,6 +158,8 @@ impl App {
                 ui.label(RichText::new(state).size(15.))
                     .on_hover_text(if self.view.demo {
                         "Demo uses sample text only."
+                    } else if active && self.view.routes.contains(&audio::Route::Reconnecting) {
+                        "Reconnecting audio. Open Details to see which source is unavailable."
                     } else if self.view.title.is_empty() {
                         "Open Details for recording information."
                     } else {
@@ -410,6 +414,10 @@ impl App {
                         waveform(ui, 32., MUTED);
                         ui.label(if v.transcribing {
                             "Transcribing…"
+                        } else if self.commands.is_some()
+                            && v.routes.contains(&audio::Route::Reconnecting)
+                        {
+                            "Reconnecting audio…"
                         } else if self.commands.is_some() {
                             "Listening for speech…"
                         } else if self.saving.contains(&v.id) {
@@ -948,27 +956,33 @@ impl App {
                 if active {
                     let enabled = demo || *on;
                     let muted = i == 0 && self.view.muted;
+                    let route = self.view.routes[i];
                     let device = if !enabled {
                         "Off"
                     } else if muted {
                         "Muted"
                     } else if demo {
                         "Demo audio"
+                    } else if route == audio::Route::Reconnecting {
+                        "Reconnecting…"
+                    } else if route == audio::Route::Fallback {
+                        "System default (temporary)"
                     } else if selected.is_empty() {
                         "System default"
                     } else {
                         selected.as_str()
                     };
+                    let color = if muted || route != audio::Route::Selected {
+                        GOLD
+                    } else {
+                        MUTED
+                    };
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(label).strong());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add(
-                                egui::Label::new(
-                                    RichText::new(device)
-                                        .color(if muted { GOLD } else { MUTED })
-                                        .size(13.),
-                                )
-                                .truncate(),
+                                egui::Label::new(RichText::new(device).color(color).size(13.))
+                                    .truncate(),
                             );
                         });
                     });

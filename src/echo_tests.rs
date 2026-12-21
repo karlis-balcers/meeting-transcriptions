@@ -273,7 +273,7 @@ fn teams_drafts_and_saved_turns() {
     };
     let change = since + Duration::from_secs_f64(first.len() as f64 / RATE as f64);
     poll("First", since);
-    tx.send(Input::Frame(SYSTEM, RATE as u32, first, change))
+    tx.send(Input::Frame(SYSTEM, 0, RATE as u32, first, change))
         .unwrap();
     poll("First", change);
     let mut draft = false;
@@ -286,7 +286,7 @@ fn teams_drafts_and_saved_turns() {
                 println!("Live draft: {text}");
                 draft = true;
                 let end = change + Duration::from_secs_f64(second.len() as f64 / RATE as f64);
-                tx.send(Input::Frame(SYSTEM, RATE as u32, second.clone(), end))
+                tx.send(Input::Frame(SYSTEM, 0, RATE as u32, second.clone(), end))
                     .unwrap();
                 poll("Second", change + Duration::from_secs(1));
                 tx.send(Input::Stop).unwrap();
