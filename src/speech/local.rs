@@ -287,9 +287,9 @@ impl LocalModel {
             .build()?
             .get(self.url)
             .send()
-            .context("Could not reach Hugging Face. Check your connection and try again.")?
+            .context("Could not reach Hugging Face, check your connection and try again")?
             .error_for_status()
-            .context("Hugging Face could not provide the model. Try again later.")?;
+            .context("Hugging Face could not provide the model, try again later")?;
         self.store(response, path, progress)
     }
 
@@ -315,7 +315,7 @@ impl LocalModel {
         loop {
             let n = source
                 .read(&mut buf)
-                .context("The download was interrupted. Try again.")?;
+                .context("The download was interrupted, try again")?;
             if n == 0 {
                 break;
             }

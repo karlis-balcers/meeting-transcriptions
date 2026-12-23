@@ -38,7 +38,7 @@ awk '$2 == "MeetingTranscriptions-macos-arm64.zip"' SHA256SUMS | shasum -a 256 -
 The first screen offers two ways to transcribe. You can change this later under **Settings → Transcription**.
 
 - **On your computer** - click **Download Parakeet Ultra · 740 MB**. The model comes from Hugging Face, and the app checks its SHA-256 before using it. You need the internet only for this download. It is kept in your settings folder, so app updates don't download it again.
-- **With an API key or your own server** - click **Use an API key or your own server**, enter the server details and save. Nothing is downloaded, and your audio goes to the server you choose. See [Settings and migration](#settings-and-migration) for the key variable.
+- **With an API key or your own server** - click **Use an API key or your own server**, paste your key and save. For a server other than OpenAI, enter its URL too. Nothing is downloaded, and your audio goes to the server you choose. See [API keys](#api-keys) for where the key is kept.
 
 ### First launch and updates
 
@@ -130,7 +130,7 @@ Start the server separately. In **Settings → Optional insights**, enable **Liv
 | llama-server (llama.cpp) | `http://127.0.0.1:8080` | Leave **Model** blank for a single loaded model. In router mode, choose a model or type its ID. URLs ending in `/v1` also work. |
 | OpenAI compatible | Enter the API base URL including `/v1` | Choose a listed model or type its ID. |
 
-Leave **Key variable** blank for a local server without authentication. **List models** contacts only the selected server and sends no meeting text. You can enter a model manually if the server doesn't provide a list. **Live checks** also supports Laya.
+Leave **API key** blank for a local server without authentication. **List models** contacts only the selected server and sends no meeting text. You can enter a model manually if the server doesn't provide a list. **Live checks** also supports Laya.
 
 ### Using speakers without duplicate transcripts
 
@@ -158,8 +158,17 @@ The app reads the previous `settings.json` when `settings-rust.json` is absent. 
 | Windows | `%APPDATA%\MeetingTranscriptions\` |
 
 - The app uses [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) through its Rust bindings for both local models. Existing Parakeet environments, older profile pictures and pasted keys are left in place. Set pictures again under **… → Speaker profiles**. Old Python `.env` files are no longer imported.
-- Choose **OpenAI compatible** only if you intend to send audio to the configured endpoint. Enter the base URL including `/v1`, model and the name of a key environment variable. An empty URL selects OpenAI and requires a key. Custom hosts use a dedicated variable, or an empty variable for an unauthenticated local server. The app never copies a pasted API key.
+- Choose **OpenAI compatible** only if you intend to send audio to the configured endpoint. Enter the base URL including `/v1`, model and [API key](#api-keys). An empty URL selects OpenAI and requires a key. Leave the key blank for an unauthenticated local server.
 - **Live checks** can estimate mood, flag possible factual issues and answer custom yes/no questions. Both live checks and AI answers send transcript text and context to the selected provider. They are off by default on fresh installs. Treat model suggestions as unverified.
+
+### API keys
+
+Paste a key under **API key** in Settings and click **Save**. The app keeps it in the macOS Keychain or Windows Credential Manager, never in its settings files. Both belong to your user account, so this works from any folder without installing the app.
+
+- Each key belongs to one server address and is sent only there. Transcription and AI answers on the same server share a key.
+- After an app update, macOS asks once for permission to use the key, because the app has no Apple developer signature. Choose **Always Allow**.
+- To remove a key, click **Remove key** and save. You can also delete the `MeetingTranscriptions` entry in Keychain Access or Credential Manager.
+- Environment variables still work. Open **Use an environment variable** and enter its name. A saved key is used first. `OPENAI_API_KEY` is sent only to OpenAI.
 
 ## Build from source
 

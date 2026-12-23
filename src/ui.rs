@@ -367,6 +367,13 @@ impl App {
         }
         true
     }
+    fn save_keys(&mut self, s: &Settings) -> bool {
+        let result = s.validate().and_then(|_| self.providers.save_keys(s));
+        if let Err(e) = &result {
+            self.error = format!("{e:#}");
+        }
+        result.is_ok()
+    }
     fn start(&mut self, demo: bool) {
         self.audio_open = false;
         self.auto = false;

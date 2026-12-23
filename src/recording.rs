@@ -728,7 +728,14 @@ mod tests {
                 let (mut socket, _) = server.accept().unwrap();
                 let request = String::from_utf8(read_request(&mut socket)).unwrap();
                 assert!(request.starts_with(endpoint));
-                let body = request.split_once("\r\n\r\n").unwrap().1;
+                let (head, body) = request.split_once("\r\n\r\n").unwrap();
+                // Typed but not saved for the first request, then saved.
+                let key = if endpoint.starts_with("GET /api") {
+                    "typed-key"
+                } else {
+                    "saved-key"
+                };
+                assert!(head.contains(&format!("Bearer {key}")), "{head}");
                 if endpoint.starts_with("GET") {
                     assert!(body.is_empty());
                 } else {
@@ -743,8 +750,9 @@ mod tests {
                 write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
             }
         });
-        let ollama = insights::models("ollama", &base, "").unwrap();
-        let llama = insights::models("llama-server", &format!("{base}/v1/"), "").unwrap();
+        let ollama = insights::models("ollama", &base, "", Some("typed-key ".into())).unwrap();
+        crate::keys::save(&base, "saved-key").unwrap();
+        let llama = insights::models("llama-server", &format!("{base}/v1/"), "", None).unwrap();
         assert_eq!(ollama, ["local:3b"]);
         assert_eq!(llama, ["large", "small"]);
         let s = Settings {
@@ -811,7 +819,7 @@ mod tests {
         let (events, rx) = unbounded();
         let engine = Engine {
             events,
-            speech: Some(Speech::Server(crate::speech::client(5.).unwrap())),
+            speech: Some(Speech::Server(crate::speech::client(5.).unwrap(), None)),
             settings: Arc::new(s),
         };
         let meeting = engine.begin(1).unwrap();
@@ -868,7 +876,7 @@ mod tests {
         let (events, rx) = unbounded();
         let engine = Engine {
             events,
-            speech: Some(Speech::Server(crate::speech::client(5.).unwrap())),
+            speech: Some(Speech::Server(crate::speech::client(5.).unwrap(), None)),
             settings: Arc::new(Settings {
                 answer_enabled: true,
                 answer_base_url: format!("http://{}", server.local_addr().unwrap()),
@@ -1175,6 +1183,8 @@ mod tests {
             transcribe_api_key_env: String::new(),
             ..Default::default()
         };
+        let own = crate::speech::server(&s.transcribe_base_url).unwrap();
+        crate::keys::save(&own, "audio-key").unwrap();
         let service = thread::spawn(move || {
             for (level, response) in [
                 (0.1, "First words."),
@@ -1185,6 +1195,7 @@ mod tests {
                 let (mut socket, _) = server.accept().unwrap();
                 let buf = read_request(&mut socket);
                 let start = buf.windows(4).position(|w| w == b"RIFF").unwrap();
+                assert!(String::from_utf8_lossy(&buf[..start]).contains("Bearer audio-key"));
                 let mut wav = hound::WavReader::new(&buf[start..]).unwrap();
                 assert_eq!(wav.spec().sample_rate, RATE as u32);
                 let samples: Vec<_> = wav

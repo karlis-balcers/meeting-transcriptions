@@ -1,7 +1,7 @@
 use crate::{
-    codex, insights,
+    codex, insights, keys,
     settings::{Check, Settings},
-    speech::{LocalModel, PARAKEET, Speech, check_server},
+    speech::{LocalModel, PARAKEET, Speech, base_url, check_server, server},
     ui::{ACCENT, MUTED, download_progress},
 };
 use crossbeam_channel::{Receiver, bounded};
@@ -9,21 +9,79 @@ use eframe::egui::{self, RichText, Ui};
 use std::path::PathBuf;
 
 fn field(ui: &mut Ui, label: &str, value: &mut String) -> bool {
+    labelled(ui, label, egui::TextEdit::singleline(value))
+}
+
+fn labelled(ui: &mut Ui, label: &str, input: egui::TextEdit) -> bool {
     if ui.available_width() < 380. {
         ui.label(label);
-        return ui
-            .add(egui::TextEdit::singleline(value).desired_width(ui.available_width()))
-            .changed();
+        return ui.add(input.desired_width(ui.available_width())).changed();
     }
     ui.horizontal(|ui| {
         ui.add_sized(
             [142., 24.],
             egui::Label::new(label).halign(egui::Align::LEFT),
         );
-        ui.add(egui::TextEdit::singleline(value).desired_width(ui.available_width()))
-            .changed()
+        ui.add(input.desired_width(ui.available_width())).changed()
     })
     .inner
+}
+
+/// A key typed in Settings. Save moves it to the system store. It never becomes
+/// part of the settings, so it cannot end up in a file.
+#[derive(Default)]
+struct KeyEdit {
+    text: String,
+    remove: bool,
+}
+
+impl KeyEdit {
+    fn typed(&self) -> Option<&str> {
+        Some(self.text.trim()).filter(|key| !key.is_empty())
+    }
+
+    /// Returns whether the key for this server may have changed.
+    fn show(&mut self, ui: &mut Ui, url: &str, var: &mut String) -> bool {
+        let server = server(url).ok();
+        let saved = server.as_deref().is_some_and(keys::saved);
+        let hint = if saved {
+            "Paste a new key to replace it"
+        } else {
+            "Paste a key if the server needs one"
+        };
+        let input = egui::TextEdit::singleline(&mut self.text)
+            .password(true)
+            .hint_text(RichText::new(hint).color(MUTED));
+        let mut changed = labelled(ui, "API key", input);
+        if self.typed().is_some() {
+            if let Some(server) = server {
+                let note = format!(
+                    "Save keeps the key in {}. Only {server} gets it.",
+                    keys::STORE
+                );
+                ui.colored_label(MUTED, note);
+            }
+        } else if saved {
+            ui.horizontal_wrapped(|ui| {
+                let (note, button) = if self.remove {
+                    ("The key is removed when you save.".into(), "Keep key")
+                } else {
+                    (format!("Key saved in {}.", keys::STORE), "Remove key")
+                };
+                ui.colored_label(MUTED, note);
+                if ui.small_button(button).clicked() {
+                    self.remove = !self.remove;
+                }
+            });
+        }
+        egui::CollapsingHeader::new("Use an environment variable")
+            .default_open(!saved && !var.is_empty() && var != "OPENAI_API_KEY")
+            .show(ui, |ui| {
+                changed |= field(ui, "Key variable", var);
+                ui.colored_label(MUTED, "Used only when no key is saved for this server.");
+            });
+        changed
+    }
 }
 
 fn scope(ui: &mut Ui, id: &str, target: &mut String) {
@@ -74,6 +132,8 @@ impl<T: Send + 'static> Lookup<T> {
 #[derive(Default)]
 pub struct Providers {
     servers: [Lookup<Vec<String>>; 2],
+    // For live checks, answers and transcription.
+    keys: [KeyEdit; 3],
     cli: Lookup<PathBuf>,
     catalog: Lookup<Vec<codex::Model>>,
     // Whether this model is on disk. Checked once, not on every frame.
@@ -84,6 +144,26 @@ pub struct Providers {
 impl Providers {
     pub fn recheck_model(&mut self) {
         self.model = None;
+    }
+
+    /// Saves or removes the keys that the user changed for the servers in use.
+    pub fn save_keys(&mut self, s: &Settings) -> anyhow::Result<()> {
+        let chat = |enabled: bool, api: &str| enabled && api != codex::PROVIDER;
+        let urls = [
+            chat(s.llm_enabled, &s.llm_api).then_some(s.llm_base_url.as_str()),
+            chat(s.answer_enabled, &s.answer_api).then_some(s.answer_base_url.as_str()),
+            (!s.local()).then(|| base_url(s)),
+        ];
+        for (edit, url) in self.keys.iter_mut().zip(urls) {
+            let Some(url) = url else { continue };
+            if let Some(key) = edit.typed() {
+                keys::save(&server(url)?, key)?;
+            } else if edit.remove {
+                keys::remove(&server(url)?)?;
+            }
+            *edit = KeyEdit::default();
+        }
+        Ok(())
     }
 
     /// Scroll to the transcription settings the next time they are drawn.
@@ -199,7 +279,13 @@ fn choice<'a>(
 }
 
 impl Lookup<Vec<String>> {
-    fn show(&mut self, ui: &mut Ui, api: &str, url: &str, key: &str, model: &mut String) {
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        (api, url, var): (&str, &str, &str),
+        typed: Option<&str>,
+        model: &mut String,
+    ) {
         self.poll();
         ui.horizontal(|ui| {
             if matches!(self, Self::Loading(_)) {
@@ -208,8 +294,9 @@ impl Lookup<Vec<String>> {
                 return;
             }
             if ui.button("List models").clicked() {
-                let (api, url, key) = (api.to_owned(), url.to_owned(), key.to_owned());
-                self.start(ui, move || insights::models(&api, &url, &key));
+                let (api, url, var) = (api.to_owned(), url.to_owned(), var.to_owned());
+                let typed = typed.map(str::to_owned);
+                self.start(ui, move || insights::models(&api, &url, &var, typed));
             }
             if let Self::Loaded(Ok(names)) = self {
                 egui::ComboBox::from_id_salt("models")
@@ -227,14 +314,14 @@ impl Lookup<Vec<String>> {
         if let Self::Loaded(Err(e)) = self {
             ui.colored_label(
                 egui::Color32::LIGHT_YELLOW,
-                format!("Could not list models. {e}"),
+                format!("Could not list models. {e:#}"),
             );
         }
     }
 }
 
 fn provider(ui: &mut Ui, s: &mut Settings, answer: bool, providers: &mut Providers) {
-    let (api, url, model, key, effort) = if answer {
+    let (api, url, model, var, effort) = if answer {
         (
             &mut s.answer_api,
             &mut s.answer_base_url,
@@ -252,6 +339,7 @@ fn provider(ui: &mut Ui, s: &mut Settings, answer: bool, providers: &mut Provide
         )
     };
     let picker = &mut providers.servers[usize::from(answer)];
+    let key = &mut providers.keys[usize::from(answer)];
     ui.horizontal_wrapped(|ui| {
         for (value, label, base) in [
             ("ollama", "Ollama", "http://127.0.0.1:11434"),
@@ -273,7 +361,8 @@ fn provider(ui: &mut Ui, s: &mut Settings, answer: bool, providers: &mut Provide
                 *api = value.into();
                 effort.clear();
                 *url = base.into();
-                key.clear();
+                var.clear();
+                *key = KeyEdit::default();
                 model.clear();
                 *picker = Lookup::Idle;
             }
@@ -298,14 +387,15 @@ fn provider(ui: &mut Ui, s: &mut Settings, answer: bool, providers: &mut Provide
     }
     // Drop the receiver too, so a late reply cannot populate another server's list.
     if field(ui, "Server URL", url) {
+        key.remove = false;
         *picker = Lookup::Idle;
     }
-    if field(ui, "Key variable", key) {
+    if key.show(ui, url, var) {
         *picker = Lookup::Idle;
     }
     if api != "laya" {
         field(ui, "Model", model);
-        picker.show(ui, api, url, key, model);
+        picker.show(ui, (api, url, var), key.typed(), model);
         if api == "llama-server" {
             ui.colored_label(
                 MUTED,
@@ -403,13 +493,15 @@ pub fn show(
             egui::Color32::LIGHT_YELLOW,
             "Audio will be sent to this server. An empty URL selects OpenAI.",
         );
-        field(ui, "Base URL (with /v1)", &mut s.transcribe_base_url);
+        let key = &mut providers.keys[2];
+        if field(ui, "Base URL (with /v1)", &mut s.transcribe_base_url) {
+            key.remove = false;
+        }
         field(ui, "Model", &mut s.transcribe_model);
-        field(ui, "Key variable", &mut s.transcribe_api_key_env);
-        ui.label(
-            "Enter an environment variable name. Leave blank for a server without authentication.",
-        );
-        if let Err(e) = check_server(s) {
+        let mut var = std::mem::take(&mut s.transcribe_api_key_env);
+        key.show(ui, base_url(s), &mut var);
+        s.transcribe_api_key_env = var;
+        if let Err(e) = check_server(s, key.typed().is_some()) {
             ui.colored_label(egui::Color32::LIGHT_YELLOW, e.to_string());
         }
         ui.add(
@@ -578,7 +670,7 @@ mod tests {
         assert!(
             !labels
                 .iter()
-                .any(|(t, _)| matches!(t.as_str(), "Server URL" | "Key variable"))
+                .any(|(t, _)| matches!(t.as_str(), "Server URL" | "API key"))
         );
         assert!(s.answer_base_url.is_empty() && s.answer_api_key_env.is_empty());
         click(&mut s, "Codex default");

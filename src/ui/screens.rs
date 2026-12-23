@@ -286,6 +286,11 @@ impl App {
     fn ready_screen(&mut self, ui: &mut Ui) {
         let compact = ui.available_height() < 265.;
         let setup = self.settings.local_model().filter(|_| self.local.is_none());
+        let missing = if self.settings.local() {
+            None
+        } else {
+            speech::check_server(&self.settings, false).err()
+        };
         let percent = self
             .downloading
             .as_ref()
@@ -310,7 +315,7 @@ impl App {
                         "Downloading speech model…"
                     } else if self.loading {
                         "Preparing transcription…"
-                    } else if setup.is_some() {
+                    } else if setup.is_some() || missing.is_some() {
                         "Set up transcription"
                     } else if !self.ready() {
                         "Choose audio sources"
@@ -359,6 +364,13 @@ impl App {
                             self.draft = Some(draft);
                             self.providers.show_transcription();
                         }
+                    } else if let Some(e) = &missing {
+                        let open = primary("Open transcription settings", ACCENT);
+                        if ui.add(open).clicked() {
+                            self.draft = Some(self.settings.clone());
+                            self.providers.show_transcription();
+                        }
+                        ui.colored_label(GOLD, e.to_string());
                     } else if ui
                         .add_enabled(
                             self.ready(),
@@ -388,7 +400,7 @@ impl App {
                     if !compact {
                         ui.add_space(12.);
                     }
-                    if !self.settings.local() {
+                    if !self.settings.local() && missing.is_none() {
                         ui.colored_label(GOLD, "Audio goes to your transcription server.");
                     }
                     if self.settings.answer_enabled || self.settings.llm_enabled {
@@ -842,6 +854,7 @@ impl App {
                 if editing
                     && ui.add(primary("Save", ACCENT)).clicked()
                     && let Some(draft) = self.draft.clone()
+                    && self.save_keys(&draft)
                     && self.save(&draft)
                 {
                     if self.settings.local_model() != draft.local_model() {

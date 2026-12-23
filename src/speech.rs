@@ -1,8 +1,8 @@
 mod local;
 pub use local::{LocalModel, PARAKEET, WHISPER, known_language};
 
-use crate::settings::Settings;
-use anyhow::{Context, Result, bail, ensure};
+use crate::{keys, settings::Settings};
+use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use reqwest::blocking::{Client, multipart};
 use std::{io::Cursor, sync::Arc, time::Duration};
@@ -12,19 +12,22 @@ pub const RATE: usize = 16000;
 #[derive(Clone)]
 pub enum Speech {
     Local(Arc<local::LocalEngine>),
-    Server(Client),
+    Server(Client, Option<String>),
 }
 
 impl Speech {
     pub fn server(s: &Settings) -> Result<Self> {
-        check_server(s)?;
-        Ok(Self::Server(client(s.transcribe_timeout_seconds)?))
+        // A new recording asks again if access to the key was denied before.
+        keys::retry();
+        check_server(s, false)?;
+        let key = api_key(base_url(s), &s.transcribe_api_key_env)?;
+        Ok(Self::Server(client(s.transcribe_timeout_seconds)?, key))
     }
 
     pub fn recognize(&self, samples: &[f32], s: &Settings) -> Result<String> {
         match self {
             Self::Local(engine) => engine.run(samples, s, false),
-            Self::Server(http) => upload(http, samples, s),
+            Self::Server(http, key) => upload(http, key.as_deref(), samples, s),
         }
     }
 
@@ -37,29 +40,37 @@ impl Speech {
     }
 }
 
-/// Finds missing server settings without contacting the server.
-pub fn check_server(s: &Settings) -> Result<()> {
+/// Finds missing server settings without contacting the server or reading the
+/// saved key. `typed` means the user has entered a key but not saved it yet.
+pub fn check_server(s: &Settings, typed: bool) -> Result<()> {
     ensure!(
         !s.transcribe_model.trim().is_empty(),
         "Enter a transcription model."
     );
-    let url = base_url(s);
-    let key = api_key(url, &s.transcribe_api_key_env)?;
+    let server = server(base_url(s))?;
+    let key = typed
+        || keys::saved(&server)
+        || environment_key(&server, &s.transcribe_api_key_env)?.is_some();
     ensure!(
-        url != OPENAI || key.is_some(),
-        "Set an API key environment variable or choose local transcription."
+        key || server != OPENAI,
+        "Enter an API key or choose On device."
     );
     Ok(())
 }
 
-const OPENAI: &str = "https://api.openai.com/v1";
-fn base_url(s: &Settings) -> &str {
+const OPENAI: &str = "https://api.openai.com";
+pub fn base_url(s: &Settings) -> &str {
     let url = s.transcribe_base_url.trim().trim_end_matches('/');
-    if url.is_empty() { OPENAI } else { url }
+    if url.is_empty() {
+        "https://api.openai.com/v1"
+    } else {
+        url
+    }
 }
 
-pub fn api_key(url: &str, var: &str) -> Result<Option<String>> {
-    let parsed = reqwest::Url::parse(url).context("Check the server URL")?;
+/// The scheme, host and port that a key belongs to.
+pub fn server(url: &str) -> Result<String> {
+    let parsed = reqwest::Url::parse(url.trim()).context("Check the server URL")?;
     ensure!(
         parsed.scheme() == "https"
             || (parsed.scheme() == "http"
@@ -73,23 +84,35 @@ pub fn api_key(url: &str, var: &str) -> Result<Option<String>> {
             && parsed.fragment().is_none(),
         "Use a server base URL without credentials or query parameters."
     );
+    Ok(parsed.origin().ascii_serialization())
+}
+
+/// The key saved for this server, or the one in the environment variable.
+/// Can wait for permission to read the saved key.
+pub fn api_key(url: &str, var: &str) -> Result<Option<String>> {
+    let server = server(url)?;
+    if let Some(key) = keys::read(&server)? {
+        return Ok(Some(key));
+    }
+    environment_key(&server, var)
+}
+
+fn environment_key(server: &str, var: &str) -> Result<Option<String>> {
     let var = var.trim();
-    if var.is_empty() {
+    // This key belongs to OpenAI. Never send it to another server. Variable
+    // names ignore case on Windows.
+    if var.is_empty() || (var.eq_ignore_ascii_case("OPENAI_API_KEY") && server != OPENAI) {
         return Ok(None);
     }
     ensure!(
         var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
         "Invalid API key variable name."
     );
-    if var == "OPENAI_API_KEY" && parsed.host_str() != Some("api.openai.com") {
-        bail!("For a custom server, clear the key variable or use a dedicated variable.");
-    }
-    Ok(Some(
-        std::env::var(var)
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .with_context(|| format!("Set {var} or clear the key variable for a local server."))?,
-    ))
+    std::env::var(var)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .with_context(|| format!("Enter an API key or set the environment variable {var}."))
+        .map(Some)
 }
 
 pub fn client(timeout: f64) -> Result<Client> {
@@ -117,9 +140,8 @@ fn wav(samples: &[f32]) -> Result<Vec<u8>> {
     Ok(bytes.into_inner())
 }
 
-fn upload(http: &Client, samples: &[f32], s: &Settings) -> Result<String> {
+fn upload(http: &Client, key: Option<&str>, samples: &[f32], s: &Settings) -> Result<String> {
     let url = base_url(s);
-    let key = api_key(url, &s.transcribe_api_key_env)?;
     let wav = wav(samples)?;
     for attempt in 0..=s.transcribe_max_retries {
         let mut form = multipart::Form::new()
@@ -139,7 +161,7 @@ fn upload(http: &Client, samples: &[f32], s: &Settings) -> Result<String> {
         let mut request = http
             .post(format!("{url}/audio/transcriptions"))
             .multipart(form);
-        if let Some(key) = &key {
+        if let Some(key) = key {
             request = request.bearer_auth(key);
         }
         match request.send().and_then(|r| r.error_for_status()) {
@@ -288,9 +310,35 @@ mod tests {
     }
     #[test]
     fn key_scope() {
-        assert!(api_key("https://other.invalid", "OPENAI_API_KEY").is_err());
+        // PATH stands in for a variable that is always set.
+        let openai = "https://api.openai.com/v1";
+        assert!(api_key(openai, "PATH").unwrap().is_some());
+        for var in ["OPENAI_API_KEY", " openai_api_key "] {
+            let url = "https://other.invalid";
+            assert!(api_key(url, var).unwrap().is_none());
+        }
+        for lookalike in [
+            "https://api.openai.com:8443",
+            "https://api.openai.com.invalid",
+        ] {
+            assert_ne!(server(lookalike).unwrap(), OPENAI);
+        }
+        assert_eq!(server(openai).unwrap(), OPENAI);
         assert!(api_key("http://remote.invalid", "").is_err());
+        assert!(api_key("https://user:key@remote.invalid", "").is_err());
+        assert!(api_key("https://remote.invalid", "MISSING_KEY_VARIABLE").is_err());
         assert!(api_key("http://127.0.0.1:8000/v1", "").unwrap().is_none());
+    }
+    #[test]
+    fn saved_keys_go_only_to_their_own_server() {
+        let own = "https://scope.invalid:8443/v1";
+        keys::save(&server(own).unwrap(), "saved").unwrap();
+        assert_eq!(api_key(own, "PATH").unwrap().as_deref(), Some("saved"));
+        let same_server = "https://SCOPE.invalid:8443/other/";
+        assert_eq!(api_key(same_server, "").unwrap().as_deref(), Some("saved"));
+        for other in ["https://scope.invalid/v1", "https://a.scope.invalid:8443"] {
+            assert!(api_key(other, "").unwrap().is_none());
+        }
     }
     #[test]
     fn mono_wav_in_memory() {

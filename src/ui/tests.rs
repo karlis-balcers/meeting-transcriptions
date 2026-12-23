@@ -1,4 +1,5 @@
 use super::*;
+use crate::keys;
 fn wait(app: &mut App, condition: impl Fn(&App) -> bool) {
     let start = Instant::now();
     while !condition(app) {
@@ -569,7 +570,8 @@ fn setup_offers_a_server_instead_of_the_download_and_settings_offer_both() {
     app.view = View::default();
     let size = vec2(460., 440.);
     let has = |labels: &[String], text: &str| labels.iter().any(|label| label == text);
-    let click = |app: &mut App, label: &str| {
+    let paste = |text: &str| egui::Event::Paste(text.into());
+    let click_and = |app: &mut App, label: &str, then: Vec<egui::Event>| {
         let area = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
         let run = |app: &mut App, events| {
             let input = egui::RawInput {
@@ -599,7 +601,9 @@ fn setup_offers_a_server_instead_of_the_download_and_settings_offer_both() {
             app,
             vec![egui::Event::PointerMoved(pos), button(true), button(false)],
         );
+        run(app, then);
     };
+    let click = |app: &mut App, label: &str| click_and(app, label, vec![]);
     click(&mut app, "Use an API key or your own server");
     assert_eq!(app.draft.as_ref().unwrap().transcribe_api, "openai");
     assert!(app.settings.local(), "nothing changes before Save");
@@ -611,6 +615,32 @@ fn setup_offers_a_server_instead_of_the_download_and_settings_offer_both() {
     for label in ["Transcription", "Base URL (with /v1)"] {
         assert!(has(&labels, label), "{labels:?}");
     }
+    let url = "https://setup.invalid/v1";
+    app.draft.as_mut().unwrap().transcribe_base_url = url.into();
+    let hint = "Paste a key if the server needs one";
+    click_and(&mut app, hint, vec![paste("setup-key")]);
+    let labels = window_frame(&mut app, &ctx, size, false);
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains("Only https://setup.invalid"))
+    );
+    assert!(!labels.iter().any(|l| l.contains("setup-key")), "hidden");
+    assert!(!keys::saved("https://setup.invalid"), "not before Save");
+    let draft = app.draft.clone().unwrap();
+    assert!(app.save_keys(&draft));
+    let key = keys::read("https://setup.invalid").unwrap();
+    assert_eq!(key.as_deref(), Some("setup-key"));
+    let file = serde_json::to_string(&draft).unwrap();
+    assert!(!file.contains("setup-key"));
+    click(&mut app, "Remove key");
+    let labels = window_frame(&mut app, &ctx, size, false);
+    assert!(has(&labels, "Keep key") && keys::saved("https://setup.invalid"));
+    assert!(app.save_keys(&draft));
+    assert!(!keys::saved("https://setup.invalid"));
+    click_and(&mut app, hint, vec![paste("not a key")]);
+    assert!(!app.save_keys(&draft) && !app.error.contains("not a key"));
+    app.error.clear();
     click(&mut app, "On device");
     let labels = window_frame(&mut app, &ctx, size, false);
     assert!(
@@ -624,6 +654,21 @@ fn setup_offers_a_server_instead_of_the_download_and_settings_offer_both() {
     });
     let labels = window_frame(&mut app, &ctx, size, false);
     assert!(has(&labels, "12%"), "{labels:?}");
+
+    // A server without its key is not ready, and leads back to Settings.
+    app.downloading = None;
+    app.draft = None;
+    app.settings.transcribe_api = "openai".into();
+    app.settings.transcribe_base_url = "https://ready.invalid".into();
+    app.settings.transcribe_api_key_env = "MISSING_KEY_VARIABLE".into();
+    let labels = window_frame(&mut app, &ctx, size, false);
+    assert!(!has(&labels, "Start recording"), "{labels:?}");
+    click(&mut app, "Open transcription settings");
+    assert_eq!(app.draft.as_ref().unwrap().transcribe_api, "openai");
+    app.draft = None;
+    keys::save("https://ready.invalid", "key").unwrap();
+    let labels = window_frame(&mut app, &ctx, size, false);
+    assert!(has(&labels, "Start recording"), "{labels:?}");
 }
 
 #[test]
@@ -672,9 +717,17 @@ fn updates_stay_out_of_meetings_and_work_in_the_minimum_window() {
     assert!(labels.iter().any(|s| s == "Stats"));
     app.view = View::default();
     app.settings.transcribe_api = "openai".into();
-    let labels = render(&mut app, &ctx, vec![]);
-    for label in ["Start recording", "Later", "Settings"] {
-        assert!(labels.iter().any(|s| s == label), "{labels:?}");
+    // One server has no key yet, and the other needs none.
+    for (var, button) in [
+        ("MISSING_KEY_VARIABLE", "Open transcription settings"),
+        ("", "Start recording"),
+    ] {
+        app.settings.transcribe_base_url = "https://minimum.invalid".into();
+        app.settings.transcribe_api_key_env = var.into();
+        let labels = render(&mut app, &ctx, vec![]);
+        for label in [button, "Later", "Settings"] {
+            assert!(labels.iter().any(|s| s == label), "{labels:?}");
+        }
     }
     app.updates_open = true;
     app.update = Status::Downloading(crate::updates::tests::finished_download());

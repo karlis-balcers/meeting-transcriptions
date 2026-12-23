@@ -1883,6 +1883,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rfd",
+ "security-framework",
  "semver",
  "serde",
  "serde_json",

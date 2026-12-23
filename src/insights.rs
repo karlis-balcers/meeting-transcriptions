@@ -1,8 +1,8 @@
 //! Optional advice runs independently of capture and recognition.
 use crate::{
-    codex,
+    codex, keys,
     settings::Settings,
-    speech::{api_key, client},
+    speech::{api_key, client, server},
     store::Line,
 };
 use anyhow::{Context, Result};
@@ -21,13 +21,12 @@ fn applies(target: &str, me: bool) -> bool {
 fn request(
     api: &str,
     url: &str,
-    var: &str,
+    key: Option<String>,
     timeout: f64,
     method: Method,
     path: &str,
 ) -> Result<RequestBuilder> {
     let url = url.trim().trim_end_matches('/');
-    let key = api_key(url, var)?;
     let version = if api == "llama-server" && !url.ends_with("/v1") {
         "/v1"
     } else {
@@ -41,13 +40,22 @@ fn request(
 }
 
 /// Requested explicitly from Settings. No prompt or meeting data is needed.
-pub fn models(api: &str, url: &str, var: &str) -> Result<Vec<String>> {
+/// `typed` is a key that the user has entered but not saved yet.
+pub fn models(api: &str, url: &str, var: &str, typed: Option<String>) -> Result<Vec<String>> {
     let (path, list, name) = match api {
         "ollama" => ("api/tags", "models", "name"),
         "llama-server" | "openai" => ("models", "data", "id"),
         _ => anyhow::bail!("This server does not support listing models."),
     };
-    let data: Value = request(api, url, var, 5., Method::GET, path)?
+    server(url)?;
+    let key = match typed {
+        Some(key) => Some(keys::check(&key)?.to_owned()),
+        None => {
+            keys::retry();
+            api_key(url, var)?
+        }
+    };
+    let data: Value = request(api, url, key, 5., Method::GET, path)?
         .send()?
         .error_for_status()?
         .json()?;
@@ -111,7 +119,8 @@ fn post(
             body,
         )
     };
-    Ok(request(api, url, var, timeout, Method::POST, path)?
+    let key = api_key(url, var)?;
+    Ok(request(api, url, key, timeout, Method::POST, path)?
         .json(&body)
         .send()?
         .error_for_status()?

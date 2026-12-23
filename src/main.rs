@@ -4,6 +4,7 @@ mod audio;
 mod codex;
 mod echo;
 mod insights;
+mod keys;
 mod preferences;
 mod questions;
 mod recording;
