@@ -211,58 +211,122 @@ impl LocalModel {
         home().join(self.file)
     }
 
-    pub fn path(self) -> PathBuf {
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(bin) = exe.parent()
-        {
-            let path = if cfg!(target_os = "macos") {
-                bin.join("../Resources").join(self.file)
-            } else {
-                bin.join(self.file)
-            };
-            if path.is_file() {
-                return path;
-            }
+    // Packages contain a short note under the model's name, so check the size.
+    fn is_complete(self, path: &Path) -> bool {
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == self.bytes)
+    }
+
+    /// The downloaded model, one placed next to the app, or one left in a
+    /// backup by an update from a version that included the models.
+    pub fn find(self) -> Option<PathBuf> {
+        let exe = std::env::current_exe().unwrap_or_default();
+        let bin = exe.parent().unwrap_or(Path::new(""));
+        let beside = if cfg!(target_os = "macos") {
+            bin.join("../Resources")
+        } else {
+            bin.to_owned()
+        };
+        [self.cached(), beside.join(self.file)]
+            .into_iter()
+            .find(|path| self.is_complete(path))
+            .or_else(|| self.find_in(&crate::updates::backups()))
+    }
+
+    fn find_in(self, backups: &[PathBuf]) -> Option<PathBuf> {
+        const RESOURCES: &str = "Contents/Resources";
+        backups
+            .iter()
+            .flat_map(|dir| {
+                [
+                    dir.clone(),
+                    dir.join(RESOURCES),
+                    dir.join("MeetingTranscriptions.app").join(RESOURCES),
+                ]
+            })
+            .map(|dir| dir.join(self.file))
+            .find(|path| self.is_complete(path))
+    }
+
+    // A later update deletes the backup. Keep its model without a second download,
+    // and without using more space when both folders are on the same disk.
+    pub fn keep(self, path: PathBuf, cached: &Path) -> PathBuf {
+        if !crate::updates::in_backup(&path) {
+            return path;
         }
-        self.cached()
+        let copy = || -> Result<()> {
+            fs::create_dir_all(cached.parent().context("No model folder")?)?;
+            let part = cached.with_extension("part");
+            let _ = fs::remove_file(&part);
+            if fs::hard_link(&path, &part).is_err() {
+                fs::copy(&path, &part)?;
+            }
+            Ok(fs::rename(part, cached)?)
+        };
+        match copy() {
+            Ok(()) => cached.to_owned(),
+            Err(_) => path,
+        }
     }
 
     fn verify(self, hash: Sha256, bytes: u64) -> Result<()> {
         ensure!(
             bytes == self.bytes && format!("{:x}", hash.finalize()) == self.sha256,
-            "{} is incomplete or damaged. Reinstall the app or download the model again.",
+            "{} is incomplete or damaged. Download it again.",
             self.name
         );
         Ok(())
     }
 
-    pub fn download(self, path: &Path, mut progress: impl FnMut(u64)) -> Result<()> {
-        let dir = path.parent().context("No model folder")?;
-        fs::create_dir_all(dir)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        let mut response = Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(900))
+    /// An error from `progress` cancels the download.
+    pub fn download(self, path: &Path, progress: impl FnMut(u64) -> Result<()>) -> Result<()> {
+        // Applies to connecting and to each read, not to the whole download.
+        let response = Client::builder()
+            .https_only(true)
+            .timeout(Duration::from_secs(60))
             .build()?
             .get(self.url)
-            .send()?
-            .error_for_status()?;
+            .send()
+            .context("Could not reach Hugging Face, check your connection and try again")?
+            .error_for_status()
+            .context("Hugging Face could not provide the model, try again later")?;
+        self.store(response, path, progress)
+    }
+
+    fn store(
+        self,
+        mut source: impl Read,
+        path: &Path,
+        mut progress: impl FnMut(u64) -> Result<()>,
+    ) -> Result<()> {
+        let dir = path.parent().context("No model folder")?;
+        fs::create_dir_all(dir)?;
+        // Quitting midway leaves a large partial file. Remove it on the next try.
+        let prefix = format!(".download-{}-", self.file);
+        for entry in fs::read_dir(dir)?.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        let mut file = tempfile::Builder::new().prefix(&prefix).tempfile_in(dir)?;
         let mut buf = vec![0; 128 * 1024];
         let mut bytes = 0;
         let mut hash = Sha256::new();
         loop {
-            let n = response.read(&mut buf)?;
+            let n = source
+                .read(&mut buf)
+                .context("The download was interrupted, try again")?;
             if n == 0 {
                 break;
             }
             bytes += n as u64;
             ensure!(bytes <= self.bytes, "Unexpected speech model size.");
             hash.update(&buf[..n]);
-            tmp.write_all(&buf[..n])?;
-            progress(bytes * 100 / self.bytes);
+            file.write_all(&buf[..n])?;
+            progress(bytes * 100 / self.bytes)?;
         }
         self.verify(hash, bytes)?;
-        tmp.persist(path).map_err(|e| e.error)?;
+        file.persist(path).map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -271,7 +335,7 @@ impl LocalModel {
             fs::File::open(path).with_context(|| format!("Cannot open {}", self.name))?;
         ensure!(
             file.metadata()?.len() == self.bytes,
-            "Unexpected {} size. Reinstall the speech model.",
+            "Unexpected {} size. Download it again.",
             self.name
         );
         // Hash in chunks to avoid an extra model-sized allocation.
@@ -440,6 +504,68 @@ mod tests {
                 expected.extend(WHISPER_ONLY.split_whitespace());
             }
             assert_eq!(actual, expected, "{}", spec.name);
+        }
+    }
+
+    #[test]
+    fn downloads_are_verified_cancellable_and_leave_no_partial_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models").join(PARAKEET.file);
+        let model = LocalModel {
+            bytes: 5,
+            // SHA-256 of "model".
+            sha256: "9372c470eeadd5ecd9c3c74c2b3cb633f8e2f2fad799250a0f70d652b6b825e4",
+            ..PARAKEET
+        };
+        for invalid in ["mode", "models", "wrong"] {
+            assert!(model.store(invalid.as_bytes(), &path, |_| Ok(())).is_err());
+        }
+        let cancel = |_| anyhow::bail!("cancelled");
+        assert!(model.store("model".as_bytes(), &path, cancel).is_err());
+        let files = || fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert_eq!(files(), 0);
+        let interrupted = format!(".download-{}-abc", model.file);
+        fs::write(path.with_file_name(interrupted), "mod").unwrap();
+        assert!(!model.is_complete(&path));
+        let mut percent = 0;
+        let progress = |p| {
+            percent = p;
+            Ok(())
+        };
+        model.store("model".as_bytes(), &path, progress).unwrap();
+        assert_eq!((percent, files()), (100, 1));
+        assert!(model.is_complete(&path));
+    }
+
+    #[test]
+    fn reuses_a_model_from_the_backup_of_a_version_that_included_it() {
+        let root = tempfile::tempdir().unwrap();
+        let model = LocalModel {
+            bytes: 5,
+            ..PARAKEET
+        };
+        for resources in [
+            "",
+            "Contents/Resources",
+            "MeetingTranscriptions.app/Contents/Resources",
+        ] {
+            let work = tempfile::tempdir_in(root.path()).unwrap();
+            let [note, backup] = ["previous-1", "previous-2"]
+                .map(|name| work.path().join(format!("MeetingTranscriptions-{name}")));
+            for (dir, text) in [(&note, "Downloaded separately"), (&backup, "model")] {
+                let dir = dir.join(resources);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join(model.file), text).unwrap();
+            }
+            assert!(model.find_in(std::slice::from_ref(&note)).is_none());
+            let found = model.find_in(&[note, backup.clone()]).unwrap();
+            let cached = work.path().join("settings").join(model.file);
+            assert_eq!(model.keep(found.clone(), &cached), cached);
+            assert!(found.is_file(), "the backup stays usable");
+            fs::remove_dir_all(backup).unwrap();
+            assert_eq!(fs::read(&cached).unwrap(), b"model");
+            assert_eq!(model.keep(cached.clone(), &cached), cached);
+            assert_eq!(fs::read_dir(cached.parent().unwrap()).unwrap().count(), 1);
         }
     }
 

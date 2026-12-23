@@ -31,7 +31,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          foreach ($script in @('packaging/windows.ps1', 'install.ps1')) {
+          foreach ($script in @('packaging/windows.ps1', 'packaging/test-installer.ps1', 'install.ps1')) {
             [void][scriptblock]::Create((Get-Content -Raw $script))
           }
       - name: Check shell launchers

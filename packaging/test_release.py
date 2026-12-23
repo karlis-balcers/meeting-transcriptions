@@ -65,7 +65,8 @@ class ReleaseTests(unittest.TestCase):
 
     def test_publication_requires_matching_assets_and_commit(self):
         Path("dist").mkdir()
-        files = ["MeetingTranscriptions-macos-arm64.zip", "MeetingTranscriptions-windows-x64.zip"]
+        files = ["MeetingTranscriptions-macos-arm64.zip", "MeetingTranscriptions-windows-x64.zip",
+                 "MeetingTranscriptions-windows-x64-setup.exe"]
         for name in files:
             Path("dist", name).write_bytes(name.encode())
         sums = "".join(f"{sha256(name.encode()).hexdigest()}  {name}\n" for name in files)

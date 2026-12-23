@@ -77,6 +77,7 @@ impl App {
             && self.pending.is_none()
             && self.saving.is_empty()
             && !self.loading
+            && self.downloading.is_none()
             && !self.view.waiting()
             && self.shutdown == Shutdown::Idle
     }

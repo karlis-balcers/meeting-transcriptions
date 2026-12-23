@@ -253,6 +253,14 @@ pub(super) fn turn(
     selected
 }
 
+pub fn download_progress(ui: &mut Ui, percent: u64) {
+    ui.add(
+        egui::ProgressBar::new(percent as f32 / 100.)
+            .desired_width(220.)
+            .show_percentage(),
+    );
+}
+
 pub(super) fn suggestion(ui: &mut Ui, text: &str) {
     Frame::new()
         .inner_margin(Margin::symmetric(10, 8))

@@ -45,22 +45,54 @@ impl Line {
         if !self.same_speaker(next) || self.duration <= 0. || next.at - self.speech_end() > 1.5 {
             return false;
         }
-        let text = self
-            .text
-            .trim_end()
-            .trim_end_matches(['"', '\'', '”', '’', '»', ')', ']', '}', '」', '』']);
-        !text.ends_with([
-            '.', '!', '?', '…', '。', '！', '？', '؟', '।', '॥', '።', '։',
-        ]) || matches!(
-            text.split_whitespace().next_back(),
-            Some("Dr." | "Mr." | "Mrs." | "Ms." | "Prof." | "e.g." | "i.e.")
-        )
+        !ends_sentence(&self.text)
     }
     pub fn questions(&self) -> usize {
         let n = self.text.matches(['?', '？', '؟']).count();
-        let mut words = self.text.split_whitespace();
-        let first = words.next().unwrap_or("").to_lowercase();
-        if n==0 && words.take(2).count()==2 && "what why how when where who which can could would should do does did is are will shall have has".split_whitespace().any(|w|w==first) {1} else {n}
+        // Trust the punctuation when there is any. A sentence that ends with a
+        // period isn't a question, even if it starts like one.
+        if n > 0 || ends_sentence(&self.text) {
+            return n;
+        }
+        usize::from(starts_like_question(&self.text))
+    }
+}
+
+fn ends_sentence(text: &str) -> bool {
+    let text = text
+        .trim_end()
+        .trim_end_matches(['"', '\'', '”', '’', '»', ')', ']', '}', '」', '』']);
+    text.ends_with([
+        '.', '!', '?', '…', '。', '！', '？', '؟', '।', '॥', '።', '։',
+    ]) && !matches!(
+        text.split_whitespace().next_back(),
+        Some("Dr." | "Mr." | "Mrs." | "Ms." | "Prof." | "e.g." | "i.e.")
+    )
+}
+
+fn starts_like_question(text: &str) -> bool {
+    const VERBS: &str = "can could would should do does did is are will shall have has";
+    const SUBJECTS: &str = "i you we they he she it this that there the anyone someone everyone";
+    let mut words = text.split_whitespace().map(|w| {
+        w.trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase()
+    });
+    let (Some(first), Some(second), Some(_)) = (words.next(), words.next(), words.next()) else {
+        return false;
+    };
+    let any = |list: &str, word: &str| list.split_whitespace().any(|w| w == word);
+    match first.as_str() {
+        "what" | "why" | "how" | "when" | "where" | "who" => {
+            any(VERBS, &second)
+                || any(
+                    "was were am about much many long far often time kind",
+                    &second,
+                )
+        }
+        "which" => any("one ones of", &second),
+        // "Do it tomorrow" and "have the report ready" are requests.
+        "do" | "have" => any("i you we they", &second),
+        _ => any(VERBS, &first) && any(SUBJECTS, &second),
     }
 }
 
@@ -365,6 +397,42 @@ fn stats_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn questions_need_a_mark_or_a_question_opening_without_punctuation() {
+        let count = |text: &str| {
+            Line {
+                text: text.into(),
+                ..Default::default()
+            }
+            .questions()
+        };
+        for text in [
+            "Can we start Monday?",
+            "Vai varam sākt pirmdien?",
+            "when can testing start",
+            "Is there anything else",
+            "do you have the numbers",
+            "how about next week",
+            "Have we heard from Dr.",
+        ] {
+            assert_eq!(count(text), 1, "{text}");
+        }
+        assert_eq!(count("Ready? Can we start?"), 2);
+        for text in [
+            "Have a nice weekend everyone.",
+            "have a nice weekend everyone",
+            "Will do that today.",
+            "will do that today",
+            "Is fine by me",
+            "do it tomorrow please",
+            "When we finished the tests it was fine",
+            "which means we can start",
+            "Can we start. Yes, we can.",
+        ] {
+            assert_eq!(count(text), 0, "{text}");
+        }
+    }
+
     #[test]
     fn grouping_uses_speech_end_punctuation_and_both_speaker_fields() {
         let part = |name: &str, at: f64, text: &str| Line {

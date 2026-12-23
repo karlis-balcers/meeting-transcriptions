@@ -16,6 +16,7 @@ use eframe::egui::{
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -38,6 +39,14 @@ const COLORS: [Color32; 5] = [
 ];
 
 pub fn launch(demo: bool, screenshot: Option<PathBuf>) -> Result<()> {
+    // The installer looks for this and waits until the app is closed. Windows
+    // releases it when the process ends.
+    #[cfg(windows)]
+    // SAFETY: The name is a static string, and there are no security attributes.
+    unsafe {
+        use windows::{Win32::System::Threading::CreateMutexW, core::w};
+        CreateMutexW(None, false, w!("MeetingTranscriptions"))?;
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([460., 440.])
         .with_min_inner_size([340., 210.]);
@@ -96,7 +105,8 @@ fn configure(ctx: &Context) {
 enum Background {
     Update(update_screen::Status),
     Devices(Result<Devices>),
-    Progress(u64),
+    Progress(speech::LocalModel, u64),
+    Downloaded(speech::LocalModel, Result<()>),
     Model(speech::LocalModel, Result<Speech>),
     Profiles(Result<Speakers>),
     Answer(u64, usize, Result<String>),
@@ -195,6 +205,13 @@ enum Shutdown {
     Quit,
 }
 
+// Dropping this cancels the download at its next progress update.
+struct ModelDownload {
+    model: speech::LocalModel,
+    percent: u64,
+    _active: Arc<()>,
+}
+
 struct App {
     settings: Settings,
     update: update_screen::Status,
@@ -207,7 +224,7 @@ struct App {
     scanning: bool,
     local: Option<Speech>,
     loading: bool,
-    downloading: Option<u64>,
+    downloading: Option<ModelDownload>,
     auto: bool,
     minimize: bool,
     moving_window: bool,
@@ -274,7 +291,7 @@ impl App {
             app.start(true);
         } else {
             app.rescan();
-            app.load(false);
+            app.load();
             if !app.config_error
                 && app.settings.check_for_updates
                 && crate::updates::packaged()
@@ -292,45 +309,50 @@ impl App {
             let _ = tx.send(Background::Devices(audio::devices()));
         });
     }
-    fn load(&mut self, download: bool) {
+    fn load(&mut self) {
         let Some(model) = self.settings.local_model() else {
             return;
         };
-        if self.loading || self.local.is_some() || (!download && !model.path().is_file()) {
+        if self.loading || self.local.is_some() {
             return;
         }
+        let Some(path) = model.find() else {
+            return;
+        };
         self.loading = true;
-        if download {
-            self.error.clear();
-        }
         let tx = self.background.0.clone();
-        if download {
-            self.downloading = Some(0);
-        }
         thread::spawn(move || {
-            let path = if download {
-                model.cached()
-            } else {
-                model.path()
-            };
-            let load = || {
-                if download {
-                    let mut last = 0;
-                    model.download(&path, |percent| {
-                        if percent != last {
-                            let _ = tx.send(Background::Progress(percent));
-                            last = percent;
-                        }
-                    })?;
+            let path = model.keep(path, &model.cached());
+            let _ = tx.send(Background::Model(model, model.load(&path)));
+        });
+    }
+    // Only ever called from a button. The app never downloads a model by itself.
+    fn download(&mut self, model: speech::LocalModel) {
+        if self.downloading.is_some() {
+            return;
+        }
+        self.error.clear();
+        let active = Arc::new(());
+        let wanted = Arc::downgrade(&active);
+        self.downloading = Some(ModelDownload {
+            model,
+            percent: 0,
+            _active: active,
+        });
+        let tx = self.background.0.clone();
+        thread::spawn(move || {
+            let mut last = 0;
+            let result = model.download(&model.cached(), |percent| {
+                anyhow::ensure!(wanted.strong_count() > 0, "Download cancelled");
+                if percent != last {
+                    let _ = tx.send(Background::Progress(model, percent));
+                    last = percent;
                 }
-                let result = model.load(&path);
-                let cached = model.cached();
-                if result.is_err() && path != cached && cached.is_file() {
-                    return model.load(&cached);
-                }
-                result
-            };
-            let _ = tx.send(Background::Model(model, load()));
+                Ok(())
+            });
+            if wanted.strong_count() > 0 {
+                let _ = tx.send(Background::Downloaded(model, result));
+            }
         });
     }
     fn open_profiles(&mut self) {
@@ -352,6 +374,13 @@ impl App {
             return false;
         }
         true
+    }
+    fn save_keys(&mut self, s: &Settings) -> bool {
+        let result = s.validate().and_then(|_| self.providers.save_keys(s));
+        if let Err(e) = &result {
+            self.error = format!("{e:#}");
+        }
+        result.is_ok()
     }
     fn start(&mut self, demo: bool) {
         self.audio_open = false;
@@ -424,7 +453,7 @@ impl App {
                     if matches!(self.update, update_screen::Status::Installing)
                         && matches!(status, update_screen::Status::Failed(_))
                     {
-                        self.load(false);
+                        self.load();
                     }
                     self.update = status;
                 }
@@ -435,13 +464,26 @@ impl App {
                         Err(e) => self.error = format!("Device scan failed. {e:#}"),
                     }
                 }
-                Background::Progress(p) => self.downloading = Some(p),
+                Background::Progress(model, percent) => {
+                    if let Some(download) = &mut self.downloading
+                        && download.model == model
+                    {
+                        download.percent = percent;
+                    }
+                }
+                Background::Downloaded(model, r) => {
+                    self.downloading = None;
+                    self.providers.recheck_model();
+                    match r {
+                        Ok(()) => self.load(),
+                        Err(e) => self.error = format!("{} was not downloaded. {e:#}", model.name),
+                    }
+                }
                 Background::Model(model, r) => {
                     self.loading = false;
-                    self.downloading = None;
-                    // Settings may have changed during a download or hash check.
+                    // Settings may have changed during the hash check.
                     if self.settings.local_model() != Some(model) {
-                        self.load(false);
+                        self.load();
                         continue;
                     }
                     match r {
@@ -603,6 +645,7 @@ impl App {
 }
 
 mod components;
+pub use components::download_progress;
 mod screens;
 mod update_screen;
 
@@ -634,7 +677,18 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(80));
             return;
         }
+        let quiet = self.error.is_empty();
         self.process();
+        // Point out lost speech or a failed save while another window is in front.
+        if quiet
+            && !self.error.is_empty()
+            && self.view.path.is_some()
+            && ctx.input(|i| i.viewport().focused == Some(false))
+        {
+            ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
         if matches!(self.update, update_screen::Status::Installed) {
             self.quit(ctx);
             return;
@@ -743,6 +797,7 @@ impl eframe::App for App {
             };
             ctx.request_repaint_after(Duration::from_millis(interval));
         } else if self.scanning
+            || self.downloading.is_some()
             || self.profiles.is_some()
             || self.view.waiting()
             || self.update.busy()

@@ -1,4 +1,5 @@
 use super::*;
+use crate::keys;
 fn wait(app: &mut App, condition: impl Fn(&App) -> bool) {
     let start = Instant::now();
     while !condition(app) {
@@ -116,10 +117,13 @@ fn closing_offers_to_keep_recording_drain_or_quit_with_work_pending() {
     draw(&mut app, vec![], true);
     click(&mut app, "Finish and quit");
     assert!(app.shutdown == Shutdown::Finish);
-    draw(&mut app, vec![], false);
+    let mut output = draw(&mut app, vec![], false);
     assert!(app.commands.is_none());
-    wait(&mut app, |a| a.saving.is_empty());
-    let output = draw(&mut app, vec![], false);
+    // A frame can lay out twice, so a fast save may already close the window.
+    if app.shutdown != Shutdown::Quit {
+        wait(&mut app, |a| a.saving.is_empty());
+        output = draw(&mut app, vec![], false);
+    }
     assert!(has_command(&output, ViewportCommand::Close));
 
     app.shutdown = Shutdown::Idle;
@@ -504,6 +508,44 @@ fn setup_names_the_local_model_and_ignores_stale_loads() {
         );
         assert!(!app.ready());
     }
+    // Nothing is downloaded until the user asks for it.
+    app.settings.languages = "auto".into();
+    let labels = render(&mut app, &ctx, vec![]);
+    for label in ["Download Parakeet Ultra · 740 MB", "Set up transcription"] {
+        assert!(labels.iter().any(|s| s == label), "{labels:?}");
+    }
+    assert!(app.downloading.is_none() && !app.loading);
+    let tx = app.background.0.clone();
+    let start = |app: &mut App| {
+        app.downloading = Some(ModelDownload {
+            model: speech::PARAKEET,
+            percent: 0,
+            _active: Arc::new(()),
+        });
+    };
+    start(&mut app);
+    tx.send(Background::Progress(speech::PARAKEET, 40)).unwrap();
+    app.process();
+    let labels = render(&mut app, &ctx, vec![]);
+    for label in ["Downloading speech model…", "40%", "Cancel download"] {
+        assert!(labels.iter().any(|s| s == label), "{labels:?}");
+    }
+    // Late progress must not bring back a cancelled download.
+    app.downloading = None;
+    tx.send(Background::Progress(speech::PARAKEET, 41)).unwrap();
+    app.process();
+    assert!(app.downloading.is_none() && app.error.is_empty());
+    start(&mut app);
+    tx.send(Background::Downloaded(
+        speech::PARAKEET,
+        Err(anyhow::anyhow!("No connection")),
+    ))
+    .unwrap();
+    app.process();
+    assert!(app.downloading.is_none());
+    assert!(app.error.contains("No connection"));
+    app.error.clear();
+
     app.settings.transcribe_api = "openai".into();
     app.loading = true;
     app.background
@@ -515,6 +557,142 @@ fn setup_names_the_local_model_and_ignores_stale_loads() {
         .unwrap();
     app.process();
     assert!(app.ready() && app.error.is_empty() && !app.loading);
+}
+
+#[test]
+fn setup_offers_a_server_instead_of_the_download_and_settings_offer_both() {
+    let ctx = Context::default();
+    configure(&ctx);
+    let mut app = App::new(true, None);
+    wait(&mut app, |a| !a.view.lines.is_empty());
+    app.stop();
+    wait(&mut app, |a| a.saving.is_empty());
+    app.view = View::default();
+    let size = vec2(460., 440.);
+    let has = |labels: &[String], text: &str| labels.iter().any(|label| label == text);
+    let paste = |text: &str| egui::Event::Paste(text.into());
+    let click_and = |app: &mut App, label: &str, then: Vec<egui::Event>| {
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let run = |app: &mut App, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(area),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| app.draw(ctx))
+        };
+        let pos = run(app, vec![])
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing {label}"));
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        run(
+            app,
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)],
+        );
+        run(app, then);
+    };
+    let click = |app: &mut App, label: &str| click_and(app, label, vec![]);
+    click(&mut app, "Use an API key or your own server");
+    assert_eq!(app.draft.as_ref().unwrap().transcribe_api, "openai");
+    assert!(app.settings.local(), "nothing changes before Save");
+    // Scrolling to the section takes effect over the next few frames.
+    for _ in 0..4 {
+        window_frame(&mut app, &ctx, size, false);
+    }
+    let labels = window_frame(&mut app, &ctx, size, false);
+    for label in ["Transcription", "Base URL (with /v1)"] {
+        assert!(has(&labels, label), "{labels:?}");
+    }
+    let url = "https://setup.invalid/v1";
+    app.draft.as_mut().unwrap().transcribe_base_url = url.into();
+    let hint = "Paste a key if the server needs one";
+    click_and(&mut app, hint, vec![paste("setup-key")]);
+    let labels = window_frame(&mut app, &ctx, size, false);
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains("Only https://setup.invalid"))
+    );
+    assert!(!labels.iter().any(|l| l.contains("setup-key")), "hidden");
+    assert!(!keys::saved("https://setup.invalid"), "not before Save");
+    let draft = app.draft.clone().unwrap();
+    assert!(app.save_keys(&draft));
+    let key = keys::read("https://setup.invalid").unwrap();
+    assert_eq!(key.as_deref(), Some("setup-key"));
+    let file = serde_json::to_string(&draft).unwrap();
+    assert!(!file.contains("setup-key"));
+    click(&mut app, "Remove key");
+    let labels = window_frame(&mut app, &ctx, size, false);
+    assert!(has(&labels, "Keep key") && keys::saved("https://setup.invalid"));
+    assert!(app.save_keys(&draft));
+    assert!(!keys::saved("https://setup.invalid"));
+    click_and(&mut app, hint, vec![paste("not a key")]);
+    assert!(!app.save_keys(&draft) && !app.error.contains("not a key"));
+    app.error.clear();
+    click(&mut app, "On device");
+    let labels = window_frame(&mut app, &ctx, size, false);
+    assert!(
+        has(&labels, "Download Parakeet Ultra · 740 MB"),
+        "{labels:?}"
+    );
+    app.downloading = Some(ModelDownload {
+        model: speech::PARAKEET,
+        percent: 12,
+        _active: Arc::new(()),
+    });
+    let labels = window_frame(&mut app, &ctx, size, false);
+    assert!(has(&labels, "12%"), "{labels:?}");
+
+    // A server without its key is not ready, and leads back to Settings.
+    app.downloading = None;
+    app.draft = None;
+    app.settings.transcribe_api = "openai".into();
+    app.settings.transcribe_base_url = "https://ready.invalid".into();
+    app.settings.transcribe_api_key_env = "MISSING_KEY_VARIABLE".into();
+    let labels = window_frame(&mut app, &ctx, size, false);
+    assert!(!has(&labels, "Start recording"), "{labels:?}");
+    click(&mut app, "Open transcription settings");
+    assert_eq!(app.draft.as_ref().unwrap().transcribe_api, "openai");
+    app.draft = None;
+    keys::save("https://ready.invalid", "key").unwrap();
+    let labels = window_frame(&mut app, &ctx, size, false);
+    assert!(has(&labels, "Start recording"), "{labels:?}");
+}
+
+#[test]
+fn long_errors_wrap_in_the_minimum_window() {
+    let ctx = Context::default();
+    configure(&ctx);
+    let mut app = App::new(true, None);
+    app.error = "Parakeet Ultra was not downloaded. Check your connection and try again.".into();
+    let input = || egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            vec2(340., 210.),
+        )),
+        ..Default::default()
+    };
+    let _ = ctx.run(input(), |ctx| app.draw(ctx));
+    let output = ctx.run(input(), |ctx| app.draw(ctx));
+    let right = output.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == app.error => {
+            Some(t.visual_bounding_rect().right())
+        }
+        _ => None,
+    });
+    assert!(right.unwrap() <= 340., "{right:?}");
 }
 
 #[test]
@@ -539,9 +717,17 @@ fn updates_stay_out_of_meetings_and_work_in_the_minimum_window() {
     assert!(labels.iter().any(|s| s == "Stats"));
     app.view = View::default();
     app.settings.transcribe_api = "openai".into();
-    let labels = render(&mut app, &ctx, vec![]);
-    for label in ["Start recording", "Later", "Settings"] {
-        assert!(labels.iter().any(|s| s == label), "{labels:?}");
+    // One server has no key yet, and the other needs none.
+    for (var, button) in [
+        ("MISSING_KEY_VARIABLE", "Open transcription settings"),
+        ("", "Start recording"),
+    ] {
+        app.settings.transcribe_base_url = "https://minimum.invalid".into();
+        app.settings.transcribe_api_key_env = var.into();
+        let labels = render(&mut app, &ctx, vec![]);
+        for label in [button, "Later", "Settings"] {
+            assert!(labels.iter().any(|s| s == label), "{labels:?}");
+        }
     }
     app.updates_open = true;
     app.update = Status::Downloading(crate::updates::tests::finished_download());

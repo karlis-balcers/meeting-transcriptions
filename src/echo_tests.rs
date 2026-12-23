@@ -16,6 +16,8 @@ fn duplex(render: &[f32], mic: &[f32], enabled: bool) -> Vec<Clip> {
         echo: enabled.then(Echo::new),
         speakers: ["Me".into(), "Remote".into()],
         title: String::new(),
+        skipped: 0,
+        reported: 0,
     };
     // Two 48 kHz playback callbacks for each 16 kHz microphone callback.
     // Swap order periodically to model independent device scheduling.
@@ -132,6 +134,8 @@ fn split_drains_odd_device_callbacks_without_loopback() {
         echo: Some(Echo::new()),
         speakers: ["Me".into(), "Remote".into()],
         title: String::new(),
+        skipped: 0,
+        reported: 0,
     };
     for rate in [48000, 44100] {
         let data = vec![0.1; rate as usize / 10 + 512];

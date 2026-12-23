@@ -4,6 +4,7 @@ mod audio;
 mod codex;
 mod echo;
 mod insights;
+mod keys;
 mod preferences;
 mod questions;
 mod recording;
@@ -31,7 +32,7 @@ fn main() -> Result<()> {
             for model in [speech::PARAKEET, speech::WHISPER] {
                 let path = dir.join(model.file);
                 if !path.is_file() {
-                    model.download(&path, |_| {})?;
+                    model.download(&path, |_| Ok(()))?;
                 }
                 model.load(&path)?;
             }
@@ -54,14 +55,17 @@ fn main() -> Result<()> {
                 vec![0.; speech::RATE]
             };
             // Exercise the same selection and inference path as a recording.
-            // Packaging checks both bundled engines. A supplied WAV tests the default.
+            // Packaging checks both engines. A supplied WAV tests the default.
             for language in ["auto", "ja"] {
                 let s = settings::Settings {
                     languages: language.into(),
                     ..Default::default()
                 };
                 let model = s.local_model().context("Expected a local speech model")?;
-                let engine = model.load(&model.path())?;
+                let path = model
+                    .find()
+                    .with_context(|| format!("Download {} first", model.name))?;
+                let engine = model.load(&path)?;
                 let text = engine.recognize(&samples, &s)?;
                 if speech::Filter::new(&s)?.accepts(&s, &text) {
                     println!("{text}");

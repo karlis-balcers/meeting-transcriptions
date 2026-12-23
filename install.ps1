@@ -21,8 +21,8 @@ try {
     }
     $stage = Join-Path $work 'app'
     Expand-Archive $zip -DestinationPath $stage
-    foreach ($file in @('MeetingTranscriptions.exe','parakeet-ultra-Q8_0.gguf','ggml-base.bin')) {
-        if (-not (Test-Path "$stage\$file" -PathType Leaf)) { throw "Missing $file" }
+    if (-not (Test-Path "$stage\MeetingTranscriptions.exe" -PathType Leaf)) {
+        throw 'Missing MeetingTranscriptions.exe'
     }
     if (Get-Process MeetingTranscriptions -ErrorAction SilentlyContinue) {
         throw 'Finish your meeting and quit the running app before updating.'

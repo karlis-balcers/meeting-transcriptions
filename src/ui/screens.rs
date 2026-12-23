@@ -87,8 +87,11 @@ impl App {
                             if ui.small_button("Dismiss").clicked() {
                                 self.error.clear();
                             }
-                            ScrollArea::vertical().max_height(52.).show(ui, |ui| {
-                                ui.colored_label(RED, &self.error);
+                            // A label in a horizontal layout would not wrap.
+                            ui.vertical(|ui| {
+                                ScrollArea::vertical().max_height(52.).show(ui, |ui| {
+                                    ui.colored_label(RED, &self.error);
+                                });
                             });
                         });
                     }
@@ -283,7 +286,17 @@ impl App {
     fn ready_screen(&mut self, ui: &mut Ui) {
         let compact = ui.available_height() < 265.;
         let setup = self.settings.local_model().filter(|_| self.local.is_none());
-        let busy = self.loading || self.commands.is_some();
+        let missing = if self.settings.local() {
+            None
+        } else {
+            speech::check_server(&self.settings, false).err()
+        };
+        let percent = self
+            .downloading
+            .as_ref()
+            .filter(|d| Some(d.model) == setup)
+            .map(|d| d.percent);
+        let busy = self.loading || self.commands.is_some() || percent.is_some();
         ScrollArea::vertical()
             .id_salt("start")
             .auto_shrink([false, false])
@@ -298,9 +311,11 @@ impl App {
                     }
                     let title = if self.commands.is_some() {
                         "Opening audio devices…"
+                    } else if percent.is_some() {
+                        "Downloading speech model…"
                     } else if self.loading {
                         "Preparing transcription…"
-                    } else if setup.is_some() {
+                    } else if setup.is_some() || missing.is_some() {
                         "Set up transcription"
                     } else if !self.ready() {
                         "Choose audio sources"
@@ -328,19 +343,34 @@ impl App {
                         ui.add_space(8.);
                     }
                     if busy {
-                        if let Some(p) = self.downloading {
-                            ui.add(
-                                egui::ProgressBar::new(p as f32 / 100.)
-                                    .desired_width(220.)
-                                    .show_percentage(),
-                            );
+                        if let Some(p) = percent {
+                            download_progress(ui, p);
+                            if ui.button("Cancel download").clicked() {
+                                self.downloading = None;
+                            }
                         } else {
                             ui.spinner();
                         }
                     } else if let Some(model) = setup {
                         if ui.add(primary(&model.download_label(), ACCENT)).clicked() {
-                            self.load(true);
+                            self.download(model);
                         }
+                        let server = Button::new(
+                            RichText::new("Use an API key or your own server").color(ACCENT),
+                        );
+                        if ui.add(server.frame(false)).clicked() {
+                            let mut draft = self.settings.clone();
+                            draft.transcribe_api = "openai".into();
+                            self.draft = Some(draft);
+                            self.providers.show_transcription();
+                        }
+                    } else if let Some(e) = &missing {
+                        let open = primary("Open transcription settings", ACCENT);
+                        if ui.add(open).clicked() {
+                            self.draft = Some(self.settings.clone());
+                            self.providers.show_transcription();
+                        }
+                        ui.colored_label(GOLD, e.to_string());
                     } else if ui
                         .add_enabled(
                             self.ready(),
@@ -370,7 +400,7 @@ impl App {
                     if !compact {
                         ui.add_space(12.);
                     }
-                    if !self.settings.local() {
+                    if !self.settings.local() && missing.is_none() {
                         ui.colored_label(GOLD, "Audio goes to your transcription server.");
                     }
                     if self.settings.answer_enabled || self.settings.llm_enabled {
@@ -824,6 +854,7 @@ impl App {
                 if editing
                     && ui.add(primary("Save", ACCENT)).clicked()
                     && let Some(draft) = self.draft.clone()
+                    && self.save_keys(&draft)
                     && self.save(&draft)
                 {
                     if self.settings.local_model() != draft.local_model() {
@@ -832,7 +863,7 @@ impl App {
                     self.settings = draft;
                     self.error.clear();
                     close = true;
-                    self.load(false);
+                    self.load();
                 }
                 if ui.button(if editing { "Cancel" } else { "Back" }).clicked() {
                     close = true;
@@ -847,7 +878,16 @@ impl App {
                 if self.updates_open {
                     self.update_screen(ui);
                 } else if let Some(draft) = self.draft.as_mut() {
-                    preferences::show(ui, draft, &mut self.providers, self.local.as_ref());
+                    let percent = self.downloading.as_ref().map(|d| (d.model, d.percent));
+                    if let Some(model) = preferences::show(
+                        ui,
+                        draft,
+                        &mut self.providers,
+                        self.local.as_ref(),
+                        percent,
+                    ) {
+                        self.download(model);
+                    }
                 } else if self.audio_open {
                     self.audio_sources(ui);
                     let language = if self.settings.local_model() == Some(speech::PARAKEET) {
