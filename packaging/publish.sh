@@ -1,5 +1,5 @@
 #!/bin/bash
-# Called only by the release job, after both packages and checksums pass.
+# Called only by the release job, after all packages and checksums pass.
 set -euo pipefail
 
 tag=${RELEASE_TAG:?}
@@ -7,8 +7,9 @@ repo=${GITHUB_REPOSITORY:?}
 sha=${GITHUB_SHA:?}
 [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
 [[ $(git rev-parse HEAD) == "$sha" ]]
-(cd dist && sha256sum -- MeetingTranscriptions-macos-arm64.zip MeetingTranscriptions-windows-x64.zip | diff -u SHA256SUMS -)
-assets=(dist/MeetingTranscriptions-macos-arm64.zip dist/MeetingTranscriptions-windows-x64.zip dist/SHA256SUMS)
+files=(MeetingTranscriptions-macos-arm64.zip MeetingTranscriptions-windows-x64.zip MeetingTranscriptions-windows-x64-setup.exe)
+(cd dist && sha256sum -- "${files[@]}" | diff -u SHA256SUMS -)
+assets=("${files[@]/#/dist/}" dist/SHA256SUMS)
 
 # Refuse to attach files to a different commit on a delayed or partial rerun.
 if git show-ref --verify --quiet "refs/tags/$tag"; then

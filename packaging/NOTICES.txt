@@ -1,3 +1,6 @@
+Meeting Transcriptions · https://github.com/karlis-balcers/meeting-transcriptions
+MIT License. Copyright (c) 2025-2026 Meeting Transcriptions contributors
+
 The speech models below are not part of this package. The app downloads them
 from Hugging Face when you ask for them.
 

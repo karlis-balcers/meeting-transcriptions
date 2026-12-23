@@ -23,3 +23,13 @@ foreach ($name in @('parakeet-ultra-Q8_0.gguf', 'ggml-base.bin')) {
     $files += $note
 }
 Compress-Archive -Path $files -DestinationPath 'dist\MeetingTranscriptions-windows-x64.zip' -Force
+
+$inno = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+if (Test-Path $inno) {
+    & $inno /Qp 'packaging\installer.iss'
+    if ($LASTEXITCODE) { throw 'Installer build failed' }
+} elseif ($env:CI) {
+    throw 'Inno Setup 6 is missing'
+} else {
+    Write-Warning 'Skipped the installer. Install Inno Setup 6 to build it.'
+}

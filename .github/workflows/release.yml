@@ -90,10 +90,16 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./packaging/windows.ps1
+      - name: Install, run and uninstall
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/test-installer.ps1
       - uses: actions/upload-artifact@v7
         with:
           name: MeetingTranscriptions-${{ matrix.name }}
-          path: dist/MeetingTranscriptions-${{ matrix.name }}.zip
+          path: |
+            dist/MeetingTranscriptions-${{ matrix.name }}.zip
+            dist/MeetingTranscriptions-${{ matrix.name }}-setup.exe
           compression-level: 0
           if-no-files-found: error
 
@@ -106,11 +112,12 @@ jobs:
           pattern: MeetingTranscriptions-*
           path: dist
           merge-multiple: true
-      - name: Check both archives and generate SHA-256 checksums
+      - name: Check the packages and generate SHA-256 checksums
         working-directory: dist
         run: |
           files=(MeetingTranscriptions-macos-arm64.zip MeetingTranscriptions-windows-x64.zip)
           for file in "${files[@]}"; do unzip -tq "$file"; done
+          files+=(MeetingTranscriptions-windows-x64-setup.exe)
           sha256sum -- "${files[@]}" > SHA256SUMS
           sha256sum --strict --check SHA256SUMS
           cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
@@ -136,7 +143,7 @@ jobs:
           pattern: MeetingTranscriptions-*
           path: dist
           merge-multiple: true
-      - name: Publish both packages for the tested commit
+      - name: Publish the packages for the tested commit
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.version.outputs.tag }}

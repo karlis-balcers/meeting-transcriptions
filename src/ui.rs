@@ -39,6 +39,14 @@ const COLORS: [Color32; 5] = [
 ];
 
 pub fn launch(demo: bool, screenshot: Option<PathBuf>) -> Result<()> {
+    // The installer looks for this and waits until the app is closed. Windows
+    // releases it when the process ends.
+    #[cfg(windows)]
+    // SAFETY: The name is a static string, and there are no security attributes.
+    unsafe {
+        use windows::{Win32::System::Threading::CreateMutexW, core::w};
+        CreateMutexW(None, false, w!("MeetingTranscriptions"))?;
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([460., 440.])
         .with_min_inner_size([340., 210.]);

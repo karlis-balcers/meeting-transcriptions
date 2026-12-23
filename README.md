@@ -4,21 +4,22 @@ A Rust desktop app for live meeting transcripts. Record your microphone, the sou
 
 ## Install a prebuilt app
 
-Download your ZIP and [SHA256SUMS](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest/download/SHA256SUMS) from the **same [latest release](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest)**. Choose a release marked **v3.0.0 or later**. The app is a small download without speech models. You choose how to transcribe on the first launch. The **Source code** archives are for developers.
+Download the file for your computer and [SHA256SUMS](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest/download/SHA256SUMS) from the **same [latest release](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest)**. Choose a release marked **v3.0.0 or later**. The app is a small download without speech models. You choose how to transcribe on the first launch. The **Source code** archives are for developers.
 
 | Platform | Download | After verification |
 | --- | --- | --- |
-| Windows 10/11 x64 | [Windows ZIP](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest/download/MeetingTranscriptions-windows-x64.zip) | Right-click the ZIP, choose **Extract All**, then open `MeetingTranscriptions.exe`. |
+| Windows 10/11 x64 | [Windows installer](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest/download/MeetingTranscriptions-windows-x64-setup.exe) | Open it and follow the steps. It installs for your user account without administrator rights and adds a Start menu shortcut. |
+| Windows without installing | [Windows ZIP](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest/download/MeetingTranscriptions-windows-x64.zip) | Right-click the ZIP, choose **Extract All** and pick a folder you will keep, then open `MeetingTranscriptions.exe`. |
 | macOS 14.6+ on Apple Silicon | [Mac ZIP](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest/download/MeetingTranscriptions-macos-arm64.zip) | Unzip and drag `MeetingTranscriptions.app` to **Applications**, then open it. |
 
 ### Verify the download
 
 Save both files in the same folder and keep their original names. Open PowerShell or Terminal in that folder. If verification fails or the checksum is missing, stop and download both files again from the same release.
 
-**Windows PowerShell** prints `Checksum OK` when the ZIP matches.
+**Windows PowerShell** prints `Checksum OK` when the installer matches. For the ZIP, change the name in the first line.
 
 ```powershell
-$file = 'MeetingTranscriptions-windows-x64.zip'
+$file = 'MeetingTranscriptions-windows-x64-setup.exe'
 $entry = @(Get-Content .\SHA256SUMS | Where-Object { $_.EndsWith("  $file") })
 if ($entry.Count -eq 1 -and $entry[0] -eq "$((Get-FileHash $file -Algorithm SHA256 -ErrorAction Stop).Hash)  $file") {
     'Checksum OK'
@@ -42,7 +43,7 @@ The first screen offers two ways to transcribe. You can change this later under 
 
 ### First launch and updates
 
-The checksum detects damaged or mismatched downloads. It cannot verify the publisher's identity. Windows builds are unsigned. The Mac app has an ad hoc signature and hasn't been notarized. If macOS can't verify the developer, [Apple's first-launch guide](https://support.apple.com/en-us/102445) explains the **Open Anyway** option in **System Settings → Privacy & Security**. Use it only if you trust the release and the checksum matches. Stop if your system reports damage or malware.
+The checksum detects damaged or mismatched downloads. It cannot verify the publisher's identity. Windows builds are unsigned, so Microsoft Defender SmartScreen can warn you about an unknown publisher. The Mac app has an ad hoc signature and hasn't been notarized. If macOS can't verify the developer, [Apple's first-launch guide](https://support.apple.com/en-us/102445) explains the **Open Anyway** option in **System Settings → Privacy & Security**. Use it only if you trust the release and the checksum matches. Stop if your system reports damage or malware.
 
 Packaged apps keep the first launch offline until you choose to download a model or use a server. On later launches they check GitHub for a newer stable release in the background. The check sends no audio, transcript or settings. To turn it off, clear **Settings → Updates → Check for updates on startup** and click **Save**. You can still check manually from **… → Updates**.
 
@@ -51,6 +52,8 @@ When an update is available, click the notice to see the version and download si
 Versions up to 3.0.8 included the speech models. The first launch after updating from one of them reuses the model from the backup, so open the new version once before removing it.
 
 If you don't see **Updates** or the app folder isn't writable, quit the app and replace the extracted folder or app bundle manually using the verified ZIP. Settings and saved meetings are stored separately.
+
+To remove an installed Windows app, open **Settings → Apps → Installed apps** in Windows. The uninstaller asks whether to delete the downloaded speech models too. Settings, speaker profiles, transcripts and saved [API keys](#api-keys) stay.
 
 ## Start a meeting
 
@@ -170,6 +173,23 @@ Paste a key under **API key** in Settings and click **Save**. The app keeps it i
 - To remove a key, click **Remove key** and save. You can also delete the `MeetingTranscriptions` entry in Keychain Access or Credential Manager.
 - Environment variables still work. Open **Use an environment variable** and enter its name. A saved key is used first. `OPENAI_API_KEY` is sent only to OpenAI.
 
+## Privacy
+
+The app has no telemetry. It connects to other computers only for these features:
+
+- **Updates** - checks GitHub for a new release, starting from the second launch. You can turn this off in Settings. An update downloads only when you choose it.
+- **Speech models** - downloads a model from Hugging Face when you click its download button.
+- **Transcription server** - sends audio to the server you enter, only if you choose one instead of a model on your computer.
+- **Live checks and AI answers** - send transcript text to the provider you choose. Both are off by default.
+
+## Code signing policy
+
+Windows releases are not signed yet. The project plans to use free code signing provided by [SignPath.io](https://about.signpath.io/), with a certificate by [SignPath Foundation](https://signpath.org/). Signed files will come only from the [Release workflow](.github/workflows/release.yml) in this repository, and an approver confirms each release.
+
+- Committers and reviewers: [code owners](CODEOWNERS)
+- Approver: [karlis-balcers](https://github.com/karlis-balcers)
+- Privacy policy: [Privacy](#privacy)
+
 ## Build from source
 
 Packaged users can skip this section. Developers need current stable [Rust](https://rustup.rs/) and CMake. Cargo resolves Rust dependencies from `Cargo.lock`.
@@ -191,14 +211,18 @@ After building the macOS package, run `cargo test --release --locked -- --ignore
 
 ### Create a package
 
-Run `./packaging/macos.sh` or `.\packaging\windows.ps1` on the target OS. Both build a release, verify both models, exercise offline inference with each and create a ZIP in `dist/`. The ZIP leaves the models out. It has short text notes under their file names because the updater in v3.0.7 and v3.0.8 rejects a package without them. The optional `install.sh` and `install.ps1` scripts use a local ZIP if present, otherwise the latest checksummed release. They preserve the previous installation and refuse to interrupt a running meeting.
+Run `./packaging/macos.sh` or `.\packaging\windows.ps1` on the target OS. Both build a release, verify both models, exercise offline inference with each and create a ZIP in `dist/`. On Windows, [Inno Setup 6](https://jrsoftware.org/isinfo.php) also builds an installer from [installer.iss](packaging/installer.iss). The ZIP leaves the models out. It has short text notes under their file names because the updater in v3.0.7 and v3.0.8 rejects a package without them. The optional `install.sh` and `install.ps1` scripts use a local ZIP if present, otherwise the latest checksummed release. They preserve the previous installation and refuse to interrupt a running meeting.
 
 Run the packaged executable with `--smoke-test` to exercise both downloaded models with synthetic silence. To check CPU fallback, start a fresh process with `TRANSCRIBE_BACKENDS=cpu` and verify both models show **CPU**. Clear the variable to restore automatic selection. On Windows, use the app's device label to check the result because the release executable has no console.
 
 ### Automatic releases
 
-Every push to `main`, including a merged pull request, runs checks and builds both packages on GitHub Actions. After both platforms pass tests and offline inference, the [Release workflow](.github/workflows/release.yml) publishes the two ZIPs, `SHA256SUMS` and generated release notes for that commit. Packaging pull requests and manual runs produce preview artifacts only.
+Every push to `main`, including a merged pull request, runs checks and builds both packages on GitHub Actions. After both platforms pass tests and offline inference, the [Release workflow](.github/workflows/release.yml) installs, runs and removes the app with the Windows installer. It then publishes the installer, the two ZIPs, `SHA256SUMS` and generated release notes for that commit. Packaging pull requests and manual runs produce preview artifacts only.
 
 The first Rust release starts at `v3.0.0`. The next release increments the highest stable tag's patch number, for example `v3.0.1`. To start a new minor or major series, raise the package version in `Cargo.toml` and update `Cargo.lock` together. The workflow stamps the version into its build copies of the Rust package and macOS bundle. Check the version at the bottom of **Settings**. Pushing an explicit stable `vMAJOR.MINOR.PATCH` tag also runs the release workflow.
 
 For hardware testing, check real microphone and playback permissions on each OS, then mute, split, reset during speech, stop, and check both saved transcripts. Connect and disconnect headphones mid-recording, first with **System default**, then with a named device. Check both meters, the temporary device in **Details**, automatic return, and speech on both sides of each change in the same file. Repeat while muted and try Stop while reconnecting. In both Teams compact view and the full Windows meeting window, have two participants alternate short phrases with and without a pause. Check the first and last words of each turn in the live transcript, clipboard and Markdown.
+
+## License
+
+[MIT](LICENSE). Third-party components keep their own licenses, see [NOTICES.txt](packaging/NOTICES.txt).
