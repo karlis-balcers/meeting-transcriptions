@@ -1,14 +1,14 @@
 # Meeting Transcriptions
 
-A Rust desktop app for live meeting transcripts. Record your microphone, the sound playing through your speakers or headphones, or both. [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) transcribes offline using a compatible GPU when available and the CPU otherwise. No Python or API key is required.
+A Rust desktop app for live meeting transcripts. Record your microphone, the sound playing through your speakers or headphones, or both. [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) transcribes offline using a compatible GPU when available and the CPU otherwise. It is a separate, one-time download inside the app, with no Python or API key required. You can also skip it and use the OpenAI API or your own transcription server.
 
 ## Install a prebuilt app
 
-Download your ZIP and [SHA256SUMS](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest/download/SHA256SUMS) from the **same [latest release](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest)**. Choose a release marked **v3.0.0 or later**. Current packages include both offline speech models. The **Source code** archives are for developers.
+Download your ZIP and [SHA256SUMS](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest/download/SHA256SUMS) from the **same [latest release](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest)**. Choose a release marked **v3.0.0 or later**. The app is a small download without speech models. You choose how to transcribe on the first launch. The **Source code** archives are for developers.
 
 | Platform | Download | After verification |
 | --- | --- | --- |
-| Windows 10/11 x64 | [Windows ZIP](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest/download/MeetingTranscriptions-windows-x64.zip) | Right-click the ZIP, choose **Extract All**, then open `MeetingTranscriptions.exe`. Keep `parakeet-ultra-Q8_0.gguf` and `ggml-base.bin` beside it. |
+| Windows 10/11 x64 | [Windows ZIP](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest/download/MeetingTranscriptions-windows-x64.zip) | Right-click the ZIP, choose **Extract All**, then open `MeetingTranscriptions.exe`. |
 | macOS 14.6+ on Apple Silicon | [Mac ZIP](https://github.com/karlis-balcers/meeting-transcriptions/releases/latest/download/MeetingTranscriptions-macos-arm64.zip) | Unzip and drag `MeetingTranscriptions.app` to **Applications**, then open it. |
 
 ### Verify the download
@@ -33,13 +33,22 @@ if ($entry.Count -eq 1 -and $entry[0] -eq "$((Get-FileHash $file -Algorithm SHA2
 awk '$2 == "MeetingTranscriptions-macos-arm64.zip"' SHA256SUMS | shasum -a 256 -c -
 ```
 
+### Set up transcription
+
+The first screen offers two ways to transcribe. You can change this later under **Settings → Transcription**.
+
+- **On your computer** - click **Download Parakeet Ultra · 740 MB**. The model comes from Hugging Face, and the app checks its SHA-256 before using it. You need the internet only for this download. It is kept in your settings folder, so app updates don't download it again.
+- **With an API key or your own server** - click **Use an API key or your own server**, enter the server details and save. Nothing is downloaded, and your audio goes to the server you choose. See [Settings and migration](#settings-and-migration) for the key variable.
+
 ### First launch and updates
 
 The checksum detects damaged or mismatched downloads. It cannot verify the publisher's identity. Windows builds are unsigned. The Mac app has an ad hoc signature and hasn't been notarized. If macOS can't verify the developer, [Apple's first-launch guide](https://support.apple.com/en-us/102445) explains the **Open Anyway** option in **System Settings → Privacy & Security**. Use it only if you trust the release and the checksum matches. Stop if your system reports damage or malware.
 
-Packaged apps keep the first launch offline. On later launches they check GitHub for a newer stable release in the background. The check sends no audio, transcript or settings. To turn it off, clear **Settings → Updates → Check for updates on startup** and click **Save**. You can still check manually from **… → Updates**.
+Packaged apps keep the first launch offline until you choose to download a model or use a server. On later launches they check GitHub for a newer stable release in the background. The check sends no audio, transcript or settings. To turn it off, clear **Settings → Updates → Check for updates on startup** and click **Save**. You can still check manually from **… → Updates**.
 
-When an update is available, click the notice to see the version and download size. Choose **Download update** to fetch the ZIP, including both speech models. The app verifies the size and SHA-256 against the GitHub release before unpacking it. On Mac it also checks the app signature. Finish your recording and wait for saves to complete, then choose **Restart and install**. Each install keeps a backup in a `MeetingTranscriptions-previous-…` folder next to the app. You can remove the backup once the new version works.
+When an update is available, click the notice to see the version and download size. Choose **Download update** to fetch the ZIP. It does not include speech models, so the app keeps using the one you have. The app verifies the size and SHA-256 against the GitHub release before unpacking it. On Mac it also checks the app signature. Finish your recording and wait for saves to complete, then choose **Restart and install**. Each install keeps the version you had in a `MeetingTranscriptions-previous-…` folder next to the app and removes older backups. Backup folders with files the app does not recognize stay in place. You can remove the backup once the new version works.
+
+Versions up to 3.0.8 included the speech models. The first launch after updating from one of them reuses the model from the backup, so open the new version once before removing it.
 
 If you don't see **Updates** or the app folder isn't writable, quit the app and replace the extracted folder or app bundle manually using the verified ZIP. Settings and saved meetings are stored separately.
 
@@ -63,10 +72,10 @@ Some CPU activity is normal even with GPU acceleration. Audio capture, filtering
 
 ### Choose a transcription language
 
-Leave **Settings → Transcription → On device** selected. The audio panel shows which model is active. Only that model loads into memory.
+Under **Settings → Transcription → On device**, the app uses one of two models. Each is downloaded once, when you click its download button. The audio panel shows which model is active. Only that model loads into memory.
 
 - **Parakeet Ultra** detects the spoken language automatically. Use `auto` for English, Latvian and the other [supported European languages](https://huggingface.co/handy-computer/parakeet-ultra-gguf). Entering a supported code like `lv` also selects Ultra and still allows language detection.
-- **Whisper Base** handles other supported languages offline. Enter the language code in **Language**, for example `ja` for Japanese. Switch back to `auto` for Ultra.
+- **Whisper Base** (148 MB) handles other supported languages offline. Enter the language code in **Language**, for example `ja` for Japanese. Switch back to `auto` for Ultra.
 - Under **Names & keywords**, separate names or phrases with commas or semicolons to help Ultra recognize them.
 
 ### During a meeting
@@ -96,7 +105,7 @@ Each meeting writes a Markdown transcript, a separate `-stats.json` file and upd
 
 ### Questions and live answers
 
-- **By default**, the app finds spoken questions using punctuation and common English question openings. It shows a nearby reply or an earlier keyword match. Typed questions search the transcript for matching statements. These are quotes that may help answer a question.
+- **By default**, the app finds spoken questions using punctuation. If the text has no punctuation, it looks for common English question openings. It shows a nearby reply or an earlier keyword match. Typed questions search the transcript for matching statements. These are quotes that may help answer a question.
 - **For generated replies**, enable **Settings → AI answers to questions** before recording. Choose an AI provider and set **Auto-answer** for others, yourself, everyone or **Typed only**. Up to four automatic drafts can run at once. Additional questions wait for an available worker. Drafts appear below their question in the transcript and in **Questions**. Typed questions work during and after a meeting.
 - **Privacy** — The answer service receives the question, recent transcript lines, configured context and, for typed questions, a matching earlier excerpt if available. Typed questions and drafts stay out of the saved and copied transcript, statistics and profiles. They clear on reset, a new meeting or exit. The demo uses local matches only. Suggestions can be wrong or unavailable if the server is busy.
 
@@ -105,7 +114,7 @@ Each meeting writes a Markdown transcript, a separate `-stats.json` file and upd
 1. If needed, [install Codex CLI](https://developers.openai.com/codex/cli/) and run `codex login` in a terminal.
 2. Under **Settings → Optional insights**, enable **AI answers to questions** or **Live checks**. Choose **Codex CLI**. The app detects the executable on your PATH and in common desktop install locations. Use **Check again** after installing.
 3. Pick **Model**, choose a **Reasoning** level offered by that model and save. You can also leave both at their defaults. Each feature remembers its own choices. Try **low** for faster replies when available.
-4. Codex answers use live web search and the apps, plugins and MCP servers enabled in your Codex CLI setup by default. Under **AI answers to questions**, use **Allow web search** or **Use connected Codex apps and plugins** to turn either source off. Lookups may send parts of the question or transcript to search or connected services. Codex needs a working connection and permission to read each source.
+4. Codex answers use live web search and the apps, plugins and MCP servers enabled in your Codex CLI setup by default. Under **AI answers to questions**, use **Allow web search** or **Use connected Codex apps and plugins** to turn either source off. Lookups may send parts of the question or transcript to search or connected services. MCP servers from your own Codex configuration can only run tools they mark as read-only. Codex needs a working connection and permission to read each source.
 
 The app runs [Codex in headless mode](https://developers.openai.com/codex/noninteractive/) with your existing sign-in. You don't need a server URL or a key in the app. Each request runs in a temporary directory with a read-only sandbox and ephemeral session. The app sends meeting text through standard input and uses the final reply.
 
@@ -136,7 +145,8 @@ The filter uses [Sonora’s Rust implementation of WebRTC AEC3](https://docs.rs/
 - **System default** follows changes to your microphone or playback device during recording. If a device you chose by name disconnects, the app temporarily uses the system default and switches back when the selected device is ready. This does not change your saved settings.
 - If no device is available, the app keeps retrying. Check **Details** to see which source is reconnecting or using a temporary device. The other source keeps recording, mute stays on if set, and the same transcript continues. Speech on a disconnected source can be missed during the switch.
 - If text appears only after long stretches of speech, watch the meters in **Details**. If room noise keeps the meter above the white marker during pauses, raise **Noise threshold** under **Settings → Speech detection & filtering**. Lower it if quiet speech is missed. Set **Pause** to 1 or 2 seconds if you prefer longer pauses between turns.
-- A source build without a bundled model offers to download the selected model. The app verifies the pinned SHA-256 before loading [Parakeet Ultra Q8](https://huggingface.co/handy-computer/parakeet-ultra-gguf/tree/a1539be1b849ea7463b88343e5277b373d0c4ea9) (740 MB) or [Whisper Base](https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin) (148 MB). Subsequent launches work offline.
+- If a transcription server is too slow or stops responding, the app skips new speech segments once its queue is full. It shows how many were skipped and keeps recording.
+- If a model download fails, click the button again. Quitting or **Cancel download** discards the partial file. The app verifies the pinned SHA-256 before loading [Parakeet Ultra Q8](https://huggingface.co/handy-computer/parakeet-ultra-gguf/tree/a1539be1b849ea7463b88343e5277b373d0c4ea9) (740 MB) or [Whisper Base](https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin) (148 MB). Subsequent launches work offline.
 
 ## Settings and migration
 
@@ -170,11 +180,11 @@ Unit tests use synthetic samples, temporary folders and a loopback HTTP server. 
 
 After building the macOS package, run `cargo test --release --locked -- --ignored --nocapture` to check both models' language lists, echo cancellation, live drafts and saved turns after simulated Teams speaker changes. These tests use macOS speech synthesis and read no microphone input.
 
-### Create an offline package
+### Create a package
 
-Run `./packaging/macos.sh` or `.\packaging\windows.ps1` on the target OS. Both build a release, verify both models, exercise offline inference with each and create a ZIP in `dist/`. The optional `install.sh` and `install.ps1` scripts use a local ZIP if present, otherwise the latest checksummed release. They preserve the previous installation and refuse to interrupt a running meeting.
+Run `./packaging/macos.sh` or `.\packaging\windows.ps1` on the target OS. Both build a release, verify both models, exercise offline inference with each and create a ZIP in `dist/`. The ZIP leaves the models out. It has short text notes under their file names because the updater in v3.0.7 and v3.0.8 rejects a package without them. The optional `install.sh` and `install.ps1` scripts use a local ZIP if present, otherwise the latest checksummed release. They preserve the previous installation and refuse to interrupt a running meeting.
 
-Run the packaged executable with `--smoke-test` to exercise both models with synthetic silence. To check CPU fallback, start a fresh process with `TRANSCRIBE_BACKENDS=cpu` and verify both models show **CPU**. Clear the variable to restore automatic selection. On Windows, use the app's device label to check the result because the release executable has no console.
+Run the packaged executable with `--smoke-test` to exercise both downloaded models with synthetic silence. To check CPU fallback, start a fresh process with `TRANSCRIBE_BACKENDS=cpu` and verify both models show **CPU**. Clear the variable to restore automatic selection. On Windows, use the app's device label to check the result because the release executable has no console.
 
 ### Automatic releases
 

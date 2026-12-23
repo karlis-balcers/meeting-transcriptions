@@ -1,3 +1,6 @@
+The speech models below are not part of this package. The app downloads them
+from Hugging Face when you ask for them.
+
 Parakeet Ultra Q8_0 · Moondream, based on NVIDIA Parakeet TDT 0.6B v3
 https://huggingface.co/moondream/parakeet-ultra
 https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3

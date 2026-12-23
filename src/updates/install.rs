@@ -11,7 +11,8 @@ use tempfile::TempDir;
 const APP: &str = "MeetingTranscriptions.app";
 const EXE: &str = "MeetingTranscriptions.exe";
 const MAC_EXE: &str = "Contents/MacOS/MeetingTranscriptions";
-const WINDOWS_FILES: &[&str] = &[PARAKEET.file, WHISPER.file, "NOTICES.txt", EXE];
+const WINDOWS_FILES: &[&str] = &["NOTICES.txt", EXE];
+const BACKUP: &str = "MeetingTranscriptions-previous-";
 
 pub(super) fn destination() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
@@ -64,13 +65,7 @@ pub struct Staged {
 pub(super) fn verify(root: &Path) -> Result<()> {
     if cfg!(target_os = "macos") {
         let app = root.join(APP);
-        ensure!(
-            app.join(MAC_EXE).is_file()
-                && [PARAKEET.file, WHISPER.file]
-                    .iter()
-                    .all(|f| app.join("Contents/Resources").join(f).is_file()),
-            "Incomplete Mac package."
-        );
+        ensure!(app.join(MAC_EXE).is_file(), "Incomplete Mac package.");
         ensure!(
             Command::new("/usr/bin/codesign")
                 .args(["--verify", "--strict"])
@@ -86,6 +81,68 @@ pub(super) fn verify(root: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn is_backup(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(BACKUP))
+}
+
+pub fn in_backup(path: &Path) -> bool {
+    path.ancestors().any(is_backup)
+}
+
+fn backups_in(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| is_backup(path))
+        .collect()
+}
+
+/// Folders kept by in-app updates and by the install scripts.
+pub fn backups() -> Vec<PathBuf> {
+    let Ok(dir) = destination() else {
+        return vec![];
+    };
+    let mut found = backups_in(&dir);
+    // install.ps1 puts its backups next to the app folder.
+    if cfg!(windows)
+        && let Some(parent) = dir.parent()
+    {
+        found.extend(backups_in(parent));
+    }
+    found
+}
+
+// Each backup held the whole app, so they add up. Delete only folders that an
+// earlier update made, and leave any where someone has added other files.
+fn remove_older_backups(dest: &Path, latest: &Path) {
+    let ours = |dir: &Path| {
+        let mut names = fs::read_dir(dir)?.map(|e| e.map(|e| e.file_name()));
+        names.try_fold(true, |all, name| {
+            let name = name?;
+            Ok::<_, std::io::Error>(
+                all && [
+                    APP,
+                    EXE,
+                    "NOTICES.txt",
+                    PARAKEET.file,
+                    WHISPER.file,
+                    ".DS_Store",
+                ]
+                .iter()
+                .any(|known| name == *known),
+            )
+        })
+    };
+    for dir in backups_in(dest) {
+        if dir != latest && ours(&dir).unwrap_or(false) {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
 }
 
 impl Staged {
@@ -128,9 +185,7 @@ fn replace(
     files: &[&str],
     launch: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let backup = tempfile::Builder::new()
-        .prefix("MeetingTranscriptions-previous-")
-        .tempdir_in(dest)?;
+    let backup = tempfile::Builder::new().prefix(BACKUP).tempdir_in(dest)?;
     let mut moves = Vec::new();
     let mut move_item = |from: PathBuf, to: PathBuf| -> Result<()> {
         fs::rename(&from, &to)?;
@@ -166,7 +221,7 @@ fn replace(
         }
         return Err(error.context("Could not install the update. The original app was restored."));
     }
-    let _ = backup.keep();
+    remove_older_backups(dest, &backup.keep());
     Ok(())
 }
 
@@ -236,6 +291,16 @@ mod tests {
             fs::write(dest.join(name), "previous").unwrap();
         }
         fs::write(dest.join("unrelated"), "keep").unwrap();
+        // From two earlier updates. Someone added a file to the second one.
+        let [older, edited] = ["older", "edited"].map(|name| {
+            let dir = dest.join(format!("{BACKUP}{name}"));
+            fs::create_dir(&dir).unwrap();
+            for file in [EXE, "NOTICES.txt", PARAKEET.file, WHISPER.file] {
+                fs::write(dir.join(file), "old").unwrap();
+            }
+            dir
+        });
+        fs::write(edited.join("notes.txt"), "mine").unwrap();
         fs::write(stage.path().join("model"), "new").unwrap();
         assert!(replace(stage.path(), dest, &files, || panic!("incomplete install")).is_err());
         fs::write(stage.path().join(EXE), "new").unwrap();
@@ -249,6 +314,7 @@ mod tests {
             assert_eq!(fs::read(dest.join(name)).unwrap(), b"previous");
             assert_eq!(fs::read(stage.path().join(name)).unwrap(), b"new");
         }
+        assert!(older.exists(), "a failed update deletes nothing");
         replace(stage.path(), dest, &files, || {
             for name in files {
                 assert_eq!(fs::read(dest.join(name))?, b"new");
@@ -257,15 +323,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(fs::read(dest.join("unrelated")).unwrap(), b"keep");
-        let backup = fs::read_dir(dest)
-            .unwrap()
-            .flatten()
-            .find(|f| {
-                f.file_name()
-                    .to_string_lossy()
-                    .starts_with("MeetingTranscriptions-previous-")
-            })
-            .unwrap();
-        assert_eq!(fs::read(backup.path().join(EXE)).unwrap(), b"previous");
+        assert!(!older.exists() && edited.join("notes.txt").exists());
+        let mut backups = backups_in(dest);
+        backups.retain(|dir| *dir != edited);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(backups[0].join(EXE)).unwrap(), b"previous");
     }
 }

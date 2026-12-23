@@ -1,7 +1,8 @@
 use crate::{
     codex, insights,
     settings::{Check, Settings},
-    ui::{ACCENT, MUTED},
+    speech::{LocalModel, PARAKEET, Speech, check_server},
+    ui::{ACCENT, MUTED, download_progress},
 };
 use crossbeam_channel::{Receiver, bounded};
 use eframe::egui::{self, RichText, Ui};
@@ -75,9 +76,32 @@ pub struct Providers {
     servers: [Lookup<Vec<String>>; 2],
     cli: Lookup<PathBuf>,
     catalog: Lookup<Vec<codex::Model>>,
+    // Whether this model is on disk. Checked once, not on every frame.
+    model: Option<(LocalModel, bool)>,
+    show_transcription: bool,
 }
 
 impl Providers {
+    pub fn recheck_model(&mut self) {
+        self.model = None;
+    }
+
+    /// Scroll to the transcription settings the next time they are drawn.
+    pub fn show_transcription(&mut self) {
+        self.show_transcription = true;
+    }
+
+    fn has_model(&mut self, model: LocalModel) -> bool {
+        match self.model {
+            Some((checked, found)) if checked == model => found,
+            _ => {
+                let found = model.find().is_some();
+                self.model = Some((model, found));
+                found
+            }
+        }
+    }
+
     fn detect(&mut self, ui: &mut Ui) {
         if matches!(self.cli, Lookup::Idle) {
             self.cli.start(ui, codex::find);
@@ -296,12 +320,15 @@ fn provider(ui: &mut Ui, s: &mut Settings, answer: bool, providers: &mut Provide
     }
 }
 
+/// Returns a speech model if the user asked to download it.
 pub fn show(
     ui: &mut Ui,
     s: &mut Settings,
     providers: &mut Providers,
-    local: Option<&crate::speech::Speech>,
-) {
+    local: Option<&Speech>,
+    downloading: Option<(LocalModel, u64)>,
+) -> Option<LocalModel> {
+    let mut download = None;
     ui.spacing_mut().item_spacing.y = 9.;
     ui.spacing_mut().slider_width = (ui.available_width() - 230.).clamp(50., 110.);
     ui.label(RichText::new("Recording").strong().size(17.).color(ACCENT));
@@ -331,12 +358,15 @@ pub fn show(
     ui.checkbox(&mut s.auto_start, "Start recording automatically on launch");
     ui.checkbox(&mut s.minimize_on_record, "Minimize when recording starts");
     ui.separator();
-    ui.label(
+    let title = ui.label(
         RichText::new("Transcription")
             .strong()
             .size(17.)
             .color(ACCENT),
     );
+    if std::mem::take(&mut providers.show_transcription) {
+        title.scroll_to_me_animation(Some(egui::Align::Min), egui::style::ScrollAnimation::none());
+    }
     ui.horizontal(|ui| {
         ui.selectable_value(&mut s.transcribe_api, "local".into(), "On device");
         ui.selectable_value(&mut s.transcribe_api, "openai".into(), "OpenAI compatible");
@@ -345,7 +375,21 @@ pub fn show(
         ui.colored_label(MUTED, model.label(local)).on_hover_text(
             "Automatically uses a compatible GPU when available, otherwise the CPU.",
         );
-        if model == crate::speech::PARAKEET {
+        match downloading {
+            Some((current, percent)) if current == model => download_progress(ui, percent),
+            _ if providers.has_model(model) => {}
+            _ => {
+                let button = egui::Button::new(model.download_label());
+                if ui.add_enabled(downloading.is_none(), button).clicked() {
+                    download = Some(model);
+                }
+                ui.colored_label(
+                    MUTED,
+                    "Needed once. Comes from Hugging Face, then works offline.",
+                );
+            }
+        }
+        if model == PARAKEET {
             ui.label("Parakeet Ultra automatically detects 25 European languages, including English and Latvian. For other languages, enter a code above to use Whisper Base.");
         } else {
             ui.label(
@@ -365,6 +409,9 @@ pub fn show(
         ui.label(
             "Enter an environment variable name. Leave blank for a server without authentication.",
         );
+        if let Err(e) = check_server(s) {
+            ui.colored_label(egui::Color32::LIGHT_YELLOW, e.to_string());
+        }
         ui.add(
             egui::Slider::new(&mut s.transcribe_timeout_seconds, 1.0..=120.)
                 .text("Timeout (seconds)"),
@@ -456,6 +503,7 @@ pub fn show(
         MUTED,
         concat!("Meeting Transcriptions v", env!("CARGO_PKG_VERSION")),
     );
+    download
 }
 
 #[cfg(test)]

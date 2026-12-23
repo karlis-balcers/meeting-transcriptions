@@ -12,7 +12,7 @@ use std::{
 };
 
 mod install;
-pub use install::Staged;
+pub use install::{Staged, backups, in_backup};
 
 // Public project ID stays the same across repository renames. Use asset IDs
 // from this release so publishing another latest release cannot change the ZIP.

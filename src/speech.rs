@@ -17,16 +17,7 @@ pub enum Speech {
 
 impl Speech {
     pub fn server(s: &Settings) -> Result<Self> {
-        ensure!(
-            !s.transcribe_model.trim().is_empty(),
-            "Enter a transcription model."
-        );
-        let url = base_url(s);
-        let key = api_key(url, &s.transcribe_api_key_env)?;
-        ensure!(
-            url != OPENAI || key.is_some(),
-            "Set an API key environment variable or choose local transcription."
-        );
+        check_server(s)?;
         Ok(Self::Server(client(s.transcribe_timeout_seconds)?))
     }
 
@@ -44,6 +35,21 @@ impl Speech {
         };
         engine.run(samples, s, true).ok()
     }
+}
+
+/// Finds missing server settings without contacting the server.
+pub fn check_server(s: &Settings) -> Result<()> {
+    ensure!(
+        !s.transcribe_model.trim().is_empty(),
+        "Enter a transcription model."
+    );
+    let url = base_url(s);
+    let key = api_key(url, &s.transcribe_api_key_env)?;
+    ensure!(
+        url != OPENAI || key.is_some(),
+        "Set an API key environment variable or choose local transcription."
+    );
+    Ok(())
 }
 
 const OPENAI: &str = "https://api.openai.com/v1";
