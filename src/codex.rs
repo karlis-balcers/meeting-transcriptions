@@ -171,8 +171,13 @@ pub fn complete(
     sources: Sources,
 ) -> Result<String> {
     let path = find()?;
+    let servers = if sources.connected {
+        servers(&path)?
+    } else {
+        vec![]
+    };
     let mut cmd = Command::new(path);
-    configure(&mut cmd, model, effort, sources)?;
+    configure(&mut cmd, model, effort, sources, &servers)?;
     let lookups = match (sources.web_search, sources.connected) {
         (true, true) => {
             "Use live web search for public information and configured apps, plugins, and MCP tools for connected sources when helpful."
@@ -203,7 +208,40 @@ pub fn complete(
     Ok(text.to_owned())
 }
 
-fn configure(cmd: &mut Command, model: &str, effort: &str, sources: Sources) -> Result<()> {
+fn server_names(data: &[u8]) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Server {
+        name: String,
+    }
+    let servers: Vec<Server> = serde_json::from_slice(data)?;
+    let names: Vec<_> = servers.into_iter().map(|s| s.name).collect();
+    ensure!(
+        names.iter().all(|n| !n.is_empty()
+            && n.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))),
+        "Unexpected MCP server name."
+    );
+    Ok(names)
+}
+
+// Servers from the user's own Codex setup. Plugins configure theirs separately.
+fn servers(path: &Path) -> Result<Vec<String>> {
+    run(
+        Command::new(path).args(["mcp", "list", "--json"]),
+        None,
+        Duration::from_secs(5),
+    )
+    .and_then(|data| server_names(&data))
+    .context("Could not read your Codex MCP servers. Update Codex CLI or turn off connected apps and plugins in Settings.")
+}
+
+fn configure(
+    cmd: &mut Command,
+    model: &str,
+    effort: &str,
+    sources: Sources,
+    servers: &[String],
+) -> Result<()> {
     if sources.web_search {
         cmd.arg("--search");
     }
@@ -230,6 +268,14 @@ fn configure(cmd: &mut Command, model: &str, effort: &str, sources: Sources) -> 
             "-c",
             "apps._default.default_tools_approval_mode=\"writes\"",
         ]);
+        // Without this, Codex runs any tool its server marks as not destructive,
+        // such as creating a ticket. Nobody can approve a write in this mode, so
+        // asking for approval leaves only the read-only tools.
+        for name in servers {
+            cmd.arg("-c").arg(format!(
+                "mcp_servers.{name}.default_tools_approval_mode=\"writes\""
+            ));
+        }
     } else {
         cmd.args([
             "--ignore-user-config",
@@ -369,9 +415,16 @@ mod tests {
 
     #[test]
     fn headless_arguments_isolate_the_session_and_allow_defaults() {
+        let servers = server_names(
+            br#"[{"name":"tracker","enabled":true,"transport":{"type":"stdio"}},{"name":"team-notes"}]"#,
+        )
+        .unwrap();
+        for invalid in [r#"[{"name":"a.b=1"}]"#, r#"[{"name":""}]"#, "{}"] {
+            assert!(server_names(invalid.as_bytes()).is_err());
+        }
         let args = |model: &str, effort: &str, sources: Sources| {
             let mut cmd = Command::new("codex");
-            configure(&mut cmd, model, effort, sources).unwrap();
+            configure(&mut cmd, model, effort, sources, &servers).unwrap();
             cmd.get_args()
                 .map(|s| s.to_str().unwrap().to_owned())
                 .collect::<Vec<_>>()
@@ -393,6 +446,7 @@ mod tests {
             assert!(explicit.iter().any(|a| a == arg), "{arg}");
         }
         assert!(!explicit.iter().any(|arg| arg == "--search"));
+        assert!(!explicit.iter().any(|arg| arg.starts_with("mcp_servers.")));
         let search = args(
             "small",
             "low",
@@ -418,6 +472,10 @@ mod tests {
             },
         );
         assert!(connected.iter().any(|arg| arg == "web_search=\"disabled\""));
+        for name in ["tracker", "team-notes"] {
+            let limit = format!("mcp_servers.{name}.default_tools_approval_mode=\"writes\"");
+            assert!(connected.windows(2).any(|p| p == ["-c", limit.as_str()]));
+        }
         for arg in [
             "--ignore-user-config",
             "features.plugins=false",
@@ -432,13 +490,23 @@ mod tests {
                 .iter()
                 .any(|arg| arg == "--model" || arg.starts_with("model_reasoning_effort="))
         );
-        assert!(configure(&mut Command::new("codex"), "--help", "", Sources::default()).is_err());
+        assert!(
+            configure(
+                &mut Command::new("codex"),
+                "--help",
+                "",
+                Sources::default(),
+                &[]
+            )
+            .is_err()
+        );
         assert!(
             configure(
                 &mut Command::new("codex"),
                 "small",
                 "low\nother=true",
-                Sources::default()
+                Sources::default(),
+                &[]
             )
             .is_err()
         );
@@ -455,7 +523,7 @@ mod tests {
         assert!(executable(dir.path()).is_none());
         fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
         let mut cmd = Command::new(executable(dir.path()).unwrap());
-        configure(&mut cmd, "test", "low", Sources::default()).unwrap();
+        configure(&mut cmd, "test", "low", Sources::default(), &[]).unwrap();
         let input = "private meeting 📝\n".repeat(8192);
         let bytes = run(&mut cmd, Some(input.clone()), Duration::from_secs(3)).unwrap();
         assert_eq!(bytes, input.as_bytes());

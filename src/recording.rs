@@ -36,7 +36,7 @@ enum Work {
     Draft(usize, String, Vec<f32>),
     Text(Line),
     Rename(String, String),
-    Finish(f64, String),
+    Finish(f64, String, usize),
 }
 
 const MAX_CONCURRENT_ANSWERS: usize = 4;
@@ -105,6 +105,10 @@ struct Active {
     echo: Option<Echo>,
     speakers: [String; 2],
     title: String,
+    // Clips dropped because recognition was too far behind, and how many of
+    // them the user has been told about.
+    skipped: usize,
+    reported: usize,
 }
 impl Active {
     fn push(
@@ -140,7 +144,7 @@ impl Active {
                 if let Some(clip) = g.flush(src, &self.speakers[src])
                     && result.is_ok()
                 {
-                    result = enqueue(&self.tx, clip);
+                    result = enqueue(&self.tx, &mut self.skipped, clip);
                 }
             },
         );
@@ -183,7 +187,7 @@ impl Active {
 
     fn flush(&mut self, source: usize) -> Result<()> {
         if let Some(clip) = self.gates[source].flush(source, &self.speakers[source]) {
-            enqueue(&self.tx, clip)?;
+            enqueue(&self.tx, &mut self.skipped, clip)?;
         }
         Ok(())
     }
@@ -194,7 +198,7 @@ impl Active {
             if let Some(clip) = gate.flush(SYSTEM, &self.speakers[SYSTEM])
                 && result.is_ok()
             {
-                result = enqueue(&self.tx, clip);
+                result = enqueue(&self.tx, &mut self.skipped, clip);
             }
         });
         result
@@ -247,7 +251,7 @@ impl Active {
         }
         let _ = events.send(Event::Stopped(self.id));
         // Closing metadata goes behind the last audio even when recognition is saturated.
-        let end = Work::Finish(self.since.elapsed().as_secs_f64(), self.title);
+        let end = Work::Finish(self.since.elapsed().as_secs_f64(), self.title, self.skipped);
         if let Err(TrySendError::Full(end)) = self.tx.try_send(end) {
             thread::spawn(move || {
                 let _ = self.tx.send(end);
@@ -256,11 +260,14 @@ impl Active {
     }
 }
 
-fn enqueue(tx: &Sender<Work>, clip: Clip) -> Result<()> {
+// A stalled server must not end the meeting. Bound the memory held by waiting
+// clips and keep recording, so later speech is transcribed once it catches up.
+fn enqueue(tx: &Sender<Work>, skipped: &mut usize, clip: Clip) -> Result<()> {
     match tx.try_send(Work::Audio(clip)) {
         Ok(()) => Ok(()),
         Err(TrySendError::Full(_)) => {
-            bail!("Transcription fell behind. Last segment lost. Choose a faster engine.")
+            *skipped += 1;
+            Ok(())
         }
         Err(TrySendError::Disconnected(_)) => bail!("Transcription worker stopped."),
     }
@@ -293,6 +300,8 @@ impl Engine {
                 self.settings.remote_speaker_name.clone(),
             ],
             title: String::new(),
+            skipped: 0,
+            reported: 0,
         })
     }
 
@@ -378,6 +387,16 @@ impl Engine {
                 }
                 if tick.elapsed() >= Duration::from_millis(80) {
                     tick = Instant::now();
+                    if active.skipped > active.reported {
+                        active.reported = active.skipped;
+                        let _ = self.events.send(Event::Warning(
+                            active.id,
+                            format!(
+                                "Transcription is too slow. Segments skipped so far: {}. Recording continues.",
+                                active.skipped
+                            ),
+                        ));
+                    }
                     if active.gates[SYSTEM].hold_for_teams {
                         // Polls normally release playback. Bound memory and
                         // latency if the Teams UI Automation call stalls.
@@ -460,9 +479,9 @@ impl Engine {
                 recv(rx)->msg=>msg.context("Missing end of recording")?,
             };
             let mut line = match work {
-                Work::Finish(duration, title) => {
+                Work::Finish(duration, title, skipped) => {
                     log.finish(&lines, duration, &title)?;
-                    if partial {
+                    if partial || skipped > 0 {
                         bail!(
                             "Some speech could not be transcribed. Partial transcript saved to {}",
                             log.path.display()
@@ -913,6 +932,8 @@ mod tests {
             echo: None,
             speakers: ["Me".into(), "First".into()],
             title: "Teams call".into(),
+            skipped: 0,
+            reported: 0,
         };
         active.gates[SYSTEM].hold_for_teams = true;
         (active, work)
@@ -1082,6 +1103,8 @@ mod tests {
             echo: Some(Echo::new()),
             speakers: ["Me".into(), "Remote".into()],
             title: String::new(),
+            skipped: 0,
+            reported: 0,
         };
         // Independent 48 kHz devices, each providing 20 ms per callback.
         // 38 quiet frames reach the 750 ms default. The mic also has AEC delay.
@@ -1116,6 +1139,8 @@ mod tests {
             echo: None,
             speakers: ["Me".into(), "Kate".into()],
             title: "Weekly".into(),
+            skipped: 0,
+            reported: 0,
         };
         for gate in &mut active.gates {
             gate.push(
@@ -1136,7 +1161,7 @@ mod tests {
             assert_eq!(clip.speaker, name);
             assert_eq!(clip.duration, 0.5);
         }
-        assert!(matches!(work.try_recv(),Ok(Work::Finish(_,title)) if title=="Weekly"));
+        assert!(matches!(work.try_recv(),Ok(Work::Finish(_,title,0)) if title=="Weekly"));
     }
 
     #[test]
@@ -1250,6 +1275,93 @@ mod tests {
             }
         }
         panic!("Meeting was not saved");
+    }
+
+    #[test]
+    fn a_stalled_server_skips_clips_but_keeps_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = Settings {
+            output_dir: dir.path().to_str().unwrap().into(),
+            transcribe_api: "openai".into(),
+            transcribe_base_url: format!("http://{}/v1", server.local_addr().unwrap()),
+            transcribe_api_key_env: String::new(),
+            ..Default::default()
+        };
+        let (release, allow) = bounded::<()>(0);
+        let service = thread::spawn(move || {
+            let mut answered = 0;
+            for socket in server.incoming() {
+                let mut socket = socket.unwrap();
+                if read_request(&mut socket).starts_with(b"GET /done ") {
+                    break;
+                }
+                // Hold the first request until the queue has overflowed.
+                let _ = allow.recv();
+                answered += 1;
+                let body = format!(r#"{{"text":"Words {answered}."}}"#);
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+            answered
+        });
+        let url = s.transcribe_base_url.replace("/v1", "/done");
+        let (events, rx) = unbounded();
+        let engine = Engine {
+            events,
+            speech: Some(Speech::server(&s).unwrap()),
+            settings: Arc::new(s),
+        };
+        let (input, frames) = unbounded();
+        let active = engine.begin(1).unwrap();
+        let since = active.since;
+        let worker = thread::spawn(move || engine.capture(frames, active, false));
+        let speak = |i: u64| {
+            let mut data = vec![0.1; RATE / 2];
+            data.extend(vec![0.; RATE]);
+            let at = since + Duration::from_secs(2 * (i + 1));
+            input
+                .send(Input::Frame(SYSTEM, 0, RATE as u32, data, at))
+                .unwrap();
+        };
+        // One clip is being recognized and 32 are waiting, so some don't fit.
+        (0..40).for_each(speak);
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        loop {
+            match next() {
+                Event::Warning(1, msg) => {
+                    assert!(msg.contains("Recording continues"), "{msg}");
+                    break;
+                }
+                Event::Stopped(_) | Event::Done(..) => panic!("Recording ended"),
+                _ => {}
+            }
+        }
+        assert!(!worker.is_finished());
+        // The server recovers. Speech from here on is recognized again.
+        drop(release);
+        let mut lines = 0;
+        while lines < 32 {
+            match next() {
+                Event::Line(..) => lines += 1,
+                Event::Stopped(_) | Event::Done(..) => panic!("Recording ended"),
+                _ => {}
+            }
+        }
+        speak(40);
+        input.send(Input::Stop).unwrap();
+        worker.join().unwrap();
+        let mut last = 0.;
+        let error = loop {
+            match next() {
+                Event::Line(_, line) => last = line.at,
+                Event::Done(1, result) => break result.unwrap_err().to_string(),
+                _ => {}
+            }
+        };
+        assert!(last > 80., "speech after the stall is missing");
+        assert!(error.contains("Partial transcript saved"), "{error}");
+        let _ = reqwest::blocking::get(url);
+        assert!((33..41).contains(&service.join().unwrap()));
     }
 
     #[test]

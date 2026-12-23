@@ -158,6 +158,17 @@ fn upload(http: &Client, samples: &[f32], s: &Settings) -> Result<String> {
     unreachable!()
 }
 
+// Text that Whisper-style models tend to invent on silence. A sign-off or link
+// has to be the whole clip, because real sentences often start the same way.
+const INVENTED: &str = r"(?ix)
+    ^(?:you|bye\.|thank\ you\.|paldies!)$
+    | ^thank(?:s|\ you)\ for\ watching\b | ^thank\ you\ for\ tuning\ in\b
+    | ^(?:thanks\ for\ listening|thank\ you\ (?:for\ joining|very\ much|guys))\W*$
+    | \bplease\ subscribe\ to\ my\ channel\b | \blike,?\ (?:share,?\ )?and\ subscribe\b
+    | \bi'll\ see\ you\ in\ the\ next\ video\b
+    | amara\.org | northstarit\.co\.uk | brandhagen10\.com | abercap\.com
+    | ^(?:https?://|www\.)\S+$";
+
 pub struct Filter {
     regex: Vec<Regex>,
 }
@@ -169,8 +180,12 @@ fn list(s: &str) -> impl Iterator<Item = String> + '_ {
 impl Filter {
     pub fn new(s: &Settings) -> Result<Self> {
         let mut regex = vec![Regex::new(
-            r"(?i)\b(?:https?://|www\.)\S+|\b(?:like|share|subscribe)\b.*\bchannel\b|^[\W_]+$",
+            r"^[\W_]+$|^(?:um|\[(?:music|silence|blank_audio)\])$",
         )?];
+        // Parakeet stays empty on silence and noise, so keep all it recognizes.
+        if s.local_model() != Some(PARAKEET) {
+            regex.push(Regex::new(INVENTED)?);
+        }
         for pattern in s
             .filter_regex
             .split([';', ','])
@@ -193,21 +208,72 @@ impl Filter {
         if list(&s.keywords).any(|k| t.contains(&k)) {
             return true;
         }
-        !matches!(t.as_str(),"bye."|"um"|"you"|"thank you."|"paldies!"|"[music]"|"[silence]"|"[blank_audio]")
-            && !list(&s.filter_exact).any(|k|t==k)
-            && !list(&s.filter_prefixes).chain(list("thanks for watching,thank you for watching,thanks for listening,thank you for joining,thank you very much,thank you for tuning in,thank you guys.")).any(|k| t.starts_with(&k))
-            && !list(&s.filter_contains).chain(list("amara.org,please subscribe to my channel,i'll see you in the next video,www.northstarit.co.uk,brandhagen10.com,www.abercap.com")).any(|k|t.contains(&k))
-            && !self.regex.iter().any(|r|r.is_match(&t))
-            && !(1..s.filter_min_chars).contains(&t.chars().filter(char::is_ascii_alphabetic).count())
+        !list(&s.filter_exact).any(|k| t == k)
+            && !list(&s.filter_prefixes).any(|k| t.starts_with(&k))
+            && !list(&s.filter_contains).any(|k| t.contains(&k))
+            && !self.regex.iter().any(|r| r.is_match(&t))
+            && !(1..s.filter_min_chars).contains(&t.chars().filter(latin_letter).count())
     }
+}
+
+// Count accented letters too, so short words like "jā" or "sí" pass the minimum.
+// One character can be a whole word in other scripts, so those have no minimum.
+fn latin_letter(c: &char) -> bool {
+    c.is_alphabetic() && matches!(*c, '\0'..='\u{24f}' | '\u{1e00}'..='\u{1eff}')
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn filter_preserves_keywords() {
+    fn filter_keeps_real_sentences_and_short_words() {
         let mut s = Settings::default();
+        let speech = [
+            "Can you share that in the Teams channel?",
+            "Thank you very much. Now let us move to the budget for next year.",
+            "Thank you for joining, everyone. Today we pick a vendor.",
+            "The plan is at https://example.com and testing starts on Friday.",
+            "Jā.",
+            "Nē.",
+            "Sí.",
+            "Да.",
+            "네.",
+        ];
+        let invented = [
+            "Thanks for watching!",
+            "Thank you for watching, see you next time.",
+            "Thank you very much.",
+            "Thank you.",
+            "Subtitles by the Amara.org community",
+            "Don't forget to like, share and subscribe!",
+            "www.example.com",
+        ];
+        // Parakeet, Whisper and a server.
+        for (language, api) in [("auto", "local"), ("ja", "local"), ("auto", "openai")] {
+            s.languages = language.into();
+            s.transcribe_api = api.into();
+            let f = Filter::new(&s).unwrap();
+            for text in speech {
+                assert!(f.accepts(&s, text), "{language} {api} {text}");
+            }
+            for text in ["", "...", "Um", "[MUSIC]", "a", "ā."] {
+                assert!(!f.accepts(&s, text), "{language} {api} {text}");
+            }
+            let parakeet = s.local_model() == Some(PARAKEET);
+            for text in invented {
+                assert_eq!(f.accepts(&s, text), parakeet, "{language} {api} {text}");
+            }
+        }
+        s.filter_prefixes = "Thank you for joining".into();
+        let f = Filter::new(&s).unwrap();
+        assert!(!f.accepts(&s, speech[2]));
+    }
+    #[test]
+    fn filter_preserves_keywords() {
+        let mut s = Settings {
+            transcribe_api: "openai".into(),
+            ..Default::default()
+        };
         let f = Filter::new(&s).unwrap();
         assert!(!f.accepts(&s, "Thanks for watching!"));
         s.keywords = "watching".into();

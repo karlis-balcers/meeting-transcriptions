@@ -634,7 +634,18 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(80));
             return;
         }
+        let quiet = self.error.is_empty();
         self.process();
+        // Point out lost speech or a failed save while another window is in front.
+        if quiet
+            && !self.error.is_empty()
+            && self.view.path.is_some()
+            && ctx.input(|i| i.viewport().focused == Some(false))
+        {
+            ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
         if matches!(self.update, update_screen::Status::Installed) {
             self.quit(ctx);
             return;

@@ -116,10 +116,13 @@ fn closing_offers_to_keep_recording_drain_or_quit_with_work_pending() {
     draw(&mut app, vec![], true);
     click(&mut app, "Finish and quit");
     assert!(app.shutdown == Shutdown::Finish);
-    draw(&mut app, vec![], false);
+    let mut output = draw(&mut app, vec![], false);
     assert!(app.commands.is_none());
-    wait(&mut app, |a| a.saving.is_empty());
-    let output = draw(&mut app, vec![], false);
+    // A frame can lay out twice, so a fast save may already close the window.
+    if app.shutdown != Shutdown::Quit {
+        wait(&mut app, |a| a.saving.is_empty());
+        output = draw(&mut app, vec![], false);
+    }
     assert!(has_command(&output, ViewportCommand::Close));
 
     app.shutdown = Shutdown::Idle;
