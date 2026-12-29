@@ -568,6 +568,12 @@ fn setup_offers_a_server_instead_of_the_download_and_settings_offer_both() {
     app.stop();
     wait(&mut app, |a| a.saving.is_empty());
     app.view = View::default();
+    app.settings.output_dir = if cfg!(windows) {
+        r"X:\Transcripts"
+    } else {
+        "/transcripts"
+    }
+    .into();
     let size = vec2(460., 440.);
     let has = |labels: &[String], text: &str| labels.iter().any(|label| label == text);
     let paste = |text: &str| egui::Event::Paste(text.into());
@@ -641,6 +647,7 @@ fn setup_offers_a_server_instead_of_the_download_and_settings_offer_both() {
     click_and(&mut app, hint, vec![paste("not a key")]);
     assert!(!app.save_keys(&draft) && !app.error.contains("not a key"));
     app.error.clear();
+    app.providers.set_model_missing(speech::PARAKEET);
     click(&mut app, "On device");
     let labels = window_frame(&mut app, &ctx, size, false);
     assert!(

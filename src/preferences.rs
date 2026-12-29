@@ -6,7 +6,6 @@ use crate::{
 };
 use crossbeam_channel::{Receiver, bounded};
 use eframe::egui::{self, RichText, Ui};
-use std::path::PathBuf;
 
 fn field(ui: &mut Ui, label: &str, value: &mut String) -> bool {
     labelled(ui, label, egui::TextEdit::singleline(value))
@@ -134,7 +133,8 @@ pub struct Providers {
     servers: [Lookup<Vec<String>>; 2],
     // For live checks, answers and transcription.
     keys: [KeyEdit; 3],
-    cli: Lookup<PathBuf>,
+    cli: Lookup<codex::Installation>,
+    cli_path: Option<String>,
     catalog: Lookup<Vec<codex::Model>>,
     // Whether this model is on disk. Checked once, not on every frame.
     model: Option<(LocalModel, bool)>,
@@ -144,6 +144,11 @@ pub struct Providers {
 impl Providers {
     pub fn recheck_model(&mut self) {
         self.model = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_model_missing(&mut self, model: LocalModel) {
+        self.model = Some((model, false));
     }
 
     /// Saves or removes the keys that the user changed for the servers in use.
@@ -182,28 +187,53 @@ impl Providers {
         }
     }
 
-    fn detect(&mut self, ui: &mut Ui) {
-        if matches!(self.cli, Lookup::Idle) {
-            self.cli.start(ui, codex::find);
+    fn detect(&mut self, ui: &mut Ui, path: &mut String) {
+        ui.label("Codex executable");
+        let input = ui.add(
+            egui::TextEdit::singleline(path)
+                .hint_text("Automatic")
+                .desired_width(ui.available_width()),
+        );
+        let current = self.cli_path.as_deref() == Some(path.as_str());
+        if ui.button("Check Codex CLI").clicked()
+            || self.cli_path.is_none()
+            || (input.lost_focus() && !current)
+        {
+            self.cli_path = Some(path.clone());
+            self.catalog = Lookup::Idle;
+            let path = path.clone();
+            self.cli.start(ui, move || codex::check(&path));
         }
         self.cli.poll();
-        if let Lookup::Loaded(Err(e)) = &self.cli {
-            ui.colored_label(MUTED, e.to_string());
-            if ui.button("Check again").clicked() {
-                self.cli = Lookup::Idle;
-                self.catalog = Lookup::Idle;
-                ui.ctx().request_repaint();
+        if self.cli_path.as_deref() == Some(path.as_str()) {
+            match &self.cli {
+                Lookup::Loaded(Ok(cli)) => {
+                    ui.colored_label(
+                        egui::Color32::LIGHT_GREEN,
+                        format!("Codex CLI {} ready", cli.version),
+                    )
+                    .on_hover_text(cli.path.display().to_string());
+                }
+                Lookup::Loaded(Err(e)) => {
+                    ui.colored_label(egui::Color32::LIGHT_YELLOW, format!("{e:#}"));
+                }
+                _ => {
+                    ui.label("Checking Codex CLI…");
+                }
             }
         }
     }
 
-    fn codex(&mut self, ui: &mut Ui, model: &mut String, effort: &mut String) {
+    fn codex(&mut self, ui: &mut Ui, path: &str, model: &mut String, effort: &mut String) {
         ui.colored_label(MUTED, "Uses your Codex sign-in. Meeting text goes to the model provider. Each request counts toward your usage.");
-        let Lookup::Loaded(Ok(path)) = &self.cli else {
+        let Lookup::Loaded(Ok(installation)) = &self.cli else {
             return;
         };
+        if self.cli_path.as_deref() != Some(path) {
+            return;
+        }
         if matches!(self.catalog, Lookup::Idle) {
-            let path = path.clone();
+            let path = installation.path.clone();
             self.catalog.start(ui, move || codex::models(&path));
         }
         self.catalog.poll();
@@ -351,10 +381,8 @@ fn provider(ui: &mut Ui, s: &mut Settings, answer: bool, providers: &mut Provide
             if answer && value == "laya" {
                 continue;
             }
-            let available =
-                value != codex::PROVIDER || matches!(providers.cli, Lookup::Loaded(Ok(_)));
             if ui
-                .add_enabled(available, egui::Button::selectable(api == value, label))
+                .add(egui::Button::selectable(api == value, label))
                 .clicked()
                 && api != value
             {
@@ -382,7 +410,7 @@ fn provider(ui: &mut Ui, s: &mut Settings, answer: bool, providers: &mut Provide
                 );
             }
         }
-        providers.codex(ui, model, effort);
+        providers.codex(ui, &s.codex_path, model, effort);
         return;
     }
     // Drop the receiver too, so a late reply cannot populate another server's list.
@@ -535,8 +563,10 @@ pub fn show(
             .color(ACCENT),
     );
     ui.label("Enabled features send transcript text and context to the selected provider.");
-    if s.llm_enabled || s.answer_enabled {
-        providers.detect(ui);
+    if (s.llm_enabled && s.llm_api == codex::PROVIDER)
+        || (s.answer_enabled && s.answer_api == codex::PROVIDER)
+    {
+        providers.detect(ui, &mut s.codex_path);
     }
     ui.checkbox(&mut s.llm_enabled, "Live checks");
     if s.llm_enabled {
@@ -613,7 +643,11 @@ mod tests {
              "supported_reasoning_levels":[{"effort":"high"}]}
         ]"#).unwrap();
         let mut providers = Providers {
-            cli: Lookup::Loaded(Ok("codex".into())),
+            cli: Lookup::Loaded(Ok(codex::Installation {
+                path: "codex".into(),
+                version: "0.180.0".into(),
+            })),
+            cli_path: Some(String::new()),
             catalog: Lookup::Loaded(Ok(models)),
             ..Default::default()
         };

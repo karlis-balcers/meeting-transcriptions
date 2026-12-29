@@ -152,6 +152,7 @@ fn chat(s: &Settings, answer: bool, prompt: &str, context: &str) -> Result<Strin
     };
     if api == codex::PROVIDER {
         return codex::complete(
+            &s.codex_path,
             model,
             effort,
             prompt,

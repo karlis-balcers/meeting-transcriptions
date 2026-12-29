@@ -1,9 +1,10 @@
 //! Optional, one-shot Codex CLI requests. Called only from background workers.
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
+use serde_json::{Value, json};
 use std::{
     env,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -12,7 +13,36 @@ use std::{
 
 pub const PROVIDER: &str = "codex";
 
-pub fn find() -> Result<PathBuf> {
+fn find(override_path: &str) -> Result<PathBuf> {
+    let override_path = override_path.trim();
+    if !override_path.is_empty() {
+        let path = PathBuf::from(override_path.trim_matches('"'));
+        ensure!(
+            path.is_absolute(),
+            "Enter the full path to the Codex executable."
+        );
+        ensure!(
+            path.is_file(),
+            "The Codex executable at the configured path was not found."
+        );
+        #[cfg(windows)]
+        if path.file_name().is_some_and(|name| {
+            name.eq_ignore_ascii_case("codex.cmd") || name.eq_ignore_ascii_case("codex.ps1")
+        }) {
+            return path
+                .parent()
+                .and_then(executable)
+                .context("The Codex launcher was found, but its native executable is missing.");
+        }
+        #[cfg(windows)]
+        ensure!(
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
+            "Choose codex.exe. An npm installation also includes a native executable."
+        );
+        return Ok(path);
+    }
+
     let mut dirs: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
     // Desktop launches often omit the shell's PATH additions.
     if let Some(home) = dirs::home_dir() {
@@ -35,10 +65,45 @@ pub fn find() -> Result<PathBuf> {
     if let Some(roaming) = dirs::config_dir() {
         dirs.push(roaming.join("npm"));
     }
+    #[cfg(windows)]
+    if let Some(local) = dirs::data_local_dir() {
+        dirs.push(local.join("Microsoft/WindowsApps"));
+    }
     dirs.iter()
         .filter(|dir| dir.is_absolute())
         .find_map(|dir| executable(dir))
-        .context("Codex CLI not found. Install Codex CLI and run codex login.")
+        .context("Codex CLI not found. Install Codex CLI or enter its executable path.")
+}
+
+pub struct Installation {
+    pub path: PathBuf,
+    pub version: String,
+}
+
+pub fn check(override_path: &str) -> Result<Installation> {
+    let path = find(override_path)?;
+    let version = run(
+        Command::new(&path).arg("--version"),
+        None,
+        Duration::from_secs(5),
+    )?;
+    let version = std::str::from_utf8(&version)?
+        .trim()
+        .strip_prefix("codex-cli ")
+        .filter(|v| semver::Version::parse(v).is_ok())
+        .context("The executable did not report a Codex CLI version.")?
+        .to_owned();
+    if env::var_os("CODEX_API_KEY").is_none_or(|key| key.is_empty()) {
+        run(
+            Command::new(&path).args(["login", "status"]),
+            None,
+            Duration::from_secs(5),
+        )
+        .context(
+            "Could not verify Codex sign-in. Run codex login in a terminal, then check again.",
+        )?;
+    }
+    Ok(Installation { path, version })
 }
 
 fn executable(dir: &Path) -> Option<PathBuf> {
@@ -67,7 +132,7 @@ fn executable(dir: &Path) -> Option<PathBuf> {
             return Some(path);
         }
         // Avoid cmd.exe and PowerShell wrappers when installed through npm.
-        if dir.join("codex.cmd").is_file() {
+        if dir.join("codex.cmd").is_file() || dir.join("codex.ps1").is_file() {
             return npm_binary(&dir.join("node_modules/@openai/codex"));
         }
         None
@@ -140,14 +205,6 @@ fn catalog(data: &[u8]) -> Result<Vec<Model>> {
 }
 
 pub fn models(path: &Path) -> Result<Vec<Model>> {
-    if env::var_os("CODEX_API_KEY").is_none() {
-        run(
-            Command::new(path).args(["login", "status"]),
-            None,
-            Duration::from_secs(5),
-        )
-        .context("Run codex login in a terminal, then retry.")?;
-    }
     let mut command = Command::new(path);
     command.args(["debug", "models"]);
     let list = |cmd: &mut Command| catalog(&run(cmd, None, Duration::from_secs(8))?);
@@ -163,6 +220,7 @@ pub struct Sources {
 }
 
 pub fn complete(
+    override_path: &str,
     model: &str,
     effort: &str,
     prompt: &str,
@@ -170,14 +228,15 @@ pub fn complete(
     timeout: f64,
     sources: Sources,
 ) -> Result<String> {
-    let path = find()?;
-    let servers = if sources.connected {
-        servers(&path)?
+    let path = find(override_path)?;
+    let policies = if sources.connected {
+        connected_policies(&path)
+            .context("Could not apply read-only policies for connected Codex tools")?
     } else {
         vec![]
     };
     let mut cmd = Command::new(path);
-    configure(&mut cmd, model, effort, sources, &servers)?;
+    configure(&mut cmd, model, effort, sources, &policies)?;
     let lookups = match (sources.web_search, sources.connected) {
         (true, true) => {
             "Use live web search for public information and configured apps, plugins, and MCP tools for connected sources when helpful."
@@ -212,27 +271,177 @@ fn server_names(data: &[u8]) -> Result<Vec<String>> {
     #[derive(Deserialize)]
     struct Server {
         name: String,
+        enabled: bool,
     }
     let servers: Vec<Server> = serde_json::from_slice(data)?;
-    let names: Vec<_> = servers.into_iter().map(|s| s.name).collect();
-    ensure!(
-        names.iter().all(|n| !n.is_empty()
-            && n.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))),
-        "Unexpected MCP server name."
-    );
-    Ok(names)
+    Ok(servers
+        .into_iter()
+        .filter(|s| s.enabled)
+        .map(|s| s.name)
+        .collect())
 }
 
-// Servers from the user's own Codex setup. Plugins configure theirs separately.
-fn servers(path: &Path) -> Result<Vec<String>> {
-    run(
-        Command::new(path).args(["mcp", "list", "--json"]),
-        None,
-        Duration::from_secs(5),
-    )
-    .and_then(|data| server_names(&data))
-    .context("Could not read your Codex MCP servers. Update Codex CLI or turn off connected apps and plugins in Settings.")
+fn approval_override(prefix: &str, name: &str) -> Result<String> {
+    // Codex splits override keys on dots. Reject names that could change the scope.
+    ensure!(
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
+        "Unexpected MCP server name."
+    );
+    Ok(format!(
+        "{prefix}.{name}.default_tools_approval_mode=\"writes\""
+    ))
+}
+
+fn connected_policies(path: &Path) -> Result<Vec<String>> {
+    let list = |plugins: bool| {
+        let mut cmd = Command::new(path);
+        if !plugins {
+            cmd.args(["--disable", "plugins"]);
+        }
+        run(
+            cmd.args(["mcp", "list", "--json"]),
+            None,
+            Duration::from_secs(8),
+        )
+        .and_then(|data| server_names(&data))
+    };
+    // The full listing includes servers registered by plugins and hosted apps.
+    // A top-level override for one of those would create an entry without a transport.
+    let configured = list(false)?;
+    let plugin_names: Vec<_> = list(true)?
+        .into_iter()
+        .filter(|name| {
+            !configured.contains(name) && !matches!(name.as_str(), "codex_app" | "codex_apps")
+        })
+        .collect();
+    let mut policies = configured
+        .iter()
+        .map(|name| approval_override("mcp_servers", name))
+        .collect::<Result<Vec<_>>>()?;
+    if !plugin_names.is_empty() {
+        policies.extend(plugin_policies(path, &plugin_names)?);
+    }
+    Ok(policies)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogPage {
+    data: Vec<CatalogServer>,
+    next_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogServer {
+    name: String,
+    plugin_id: Option<String>,
+}
+
+fn plugin_override(server: &CatalogServer) -> Result<Option<String>> {
+    let Some(id) = &server.plugin_id else {
+        return Ok(None);
+    };
+    ensure!(
+        id.split_once('@')
+            .is_some_and(|(name, marketplace)| !name.is_empty()
+                && !marketplace.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-@".contains(&b))),
+        "Unexpected Codex plugin identifier."
+    );
+    approval_override(&format!("plugins.{id}.mcp_servers"), &server.name).map(Some)
+}
+
+fn plugin_policies(path: &Path, names: &[String]) -> Result<Vec<String>> {
+    let dir = tempfile::tempdir()?;
+    let mut cmd = Command::new(path);
+    hide_window(&mut cmd);
+    let mut child = cmd
+        .args(["app-server", "--disable", "hooks"])
+        .current_dir(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut input = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let (send, receive) = crossbeam_channel::bounded(1);
+    thread::spawn(move || {
+        loop {
+            let mut line = Vec::new();
+            if !matches!(
+                reader.by_ref().take(8 * 1024 * 1024).read_until(b'\n', &mut line),
+                Ok(n) if n > 0 && line.ends_with(b"\n")
+            ) || send.send(line).is_err()
+            {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let result = (|| {
+        let mut request = |message: Value| -> Result<()> {
+            writeln!(input, "{message}")?;
+            Ok(())
+        };
+        let response = |id: u32| -> Result<Value> {
+            loop {
+                let line = receive
+                    .recv_deadline(deadline)
+                    .context("Codex did not return its connected tool catalog")?;
+                let reply: Value = serde_json::from_slice(&line)
+                    .map_err(|_| anyhow::anyhow!("Codex returned an invalid catalog response."))?;
+                if reply["id"].as_u64() == Some(u64::from(id)) {
+                    return reply.get("result").cloned().context("Codex could not list plugin servers. Update Codex CLI or turn off connected apps and plugins.");
+                }
+            }
+        };
+        request(json!({"id": 0, "method": "initialize", "params": {
+            "clientInfo": {"name": "meeting-transcriptions", "version": env!("CARGO_PKG_VERSION")}
+        }}))?;
+        response(0)?;
+        request(json!({"method": "initialized"}))?;
+        let mut cursor = None::<String>;
+        let mut remaining = names.to_vec();
+        let mut policies = Vec::new();
+        for id in 1..=16 {
+            request(
+                json!({"id": id, "method": "mcpServerStatus/list", "params": {
+                    "detail": "toolsAndAuthOnly", "limit": 100, "cursor": cursor
+                }}),
+            )?;
+            let page: CatalogPage = serde_json::from_value(response(id)?).map_err(|_| {
+                anyhow::anyhow!("Codex returned an invalid connected tool catalog.")
+            })?;
+            for server in page.data {
+                if remaining.contains(&server.name)
+                    && let Some(policy) = plugin_override(&server)?
+                {
+                    policies.push(policy);
+                    remaining.retain(|name| *name != server.name);
+                }
+            }
+            if remaining.is_empty() {
+                return Ok(policies);
+            }
+            cursor = page.next_cursor;
+            if cursor.as_ref().is_none_or(|value| value.len() > 1024) {
+                break;
+            }
+        }
+        bail!(
+            "Codex could not identify all plugin servers. Turn off connected apps and plugins in Settings to use Codex without them."
+        )
+    })();
+    drop(input);
+    let _ = child.kill();
+    let _ = child.wait();
+    result
 }
 
 fn configure(
@@ -240,7 +449,7 @@ fn configure(
     model: &str,
     effort: &str,
     sources: Sources,
-    servers: &[String],
+    policies: &[String],
 ) -> Result<()> {
     if sources.web_search {
         cmd.arg("--search");
@@ -271,10 +480,8 @@ fn configure(
         // Without this, Codex runs any tool its server marks as not destructive,
         // such as creating a ticket. Nobody can approve a write in this mode, so
         // asking for approval leaves only the read-only tools.
-        for name in servers {
-            cmd.arg("-c").arg(format!(
-                "mcp_servers.{name}.default_tools_approval_mode=\"writes\""
-            ));
+        for policy in policies {
+            cmd.arg("-c").arg(policy);
         }
     } else {
         cmd.args([
@@ -323,14 +530,38 @@ fn configure(
     Ok(())
 }
 
-fn run(cmd: &mut Command, input: Option<String>, timeout: Duration) -> Result<Vec<u8>> {
-    let dir = tempfile::tempdir()?;
+fn hide_window(_cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        _cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    // stdout contains only the final answer. stderr can echo the entire prompt.
+}
+
+fn failure_message(stderr: &[u8]) -> &'static str {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if text.contains("error loading config.toml") && text.contains("invalid transport") {
+        "Codex could not load an MCP server configuration. Check connected apps and plugins in Settings."
+    } else if text.contains("error loading config.toml")
+        || text.contains("failed to load configuration")
+    {
+        "Codex could not load its configuration. Check your Codex settings in a terminal."
+    } else if text.contains("unexpected argument") || text.contains("unrecognized subcommand") {
+        "This Codex CLI does not support a required command or option. Update Codex CLI."
+    } else if text.contains("not logged in") || text.contains("401 unauthorized") {
+        "Codex sign-in failed. Run codex login in a terminal, then check again."
+    } else if text.contains("usage limit") || text.contains("rate limit exceeded") {
+        "Codex hit a usage or rate limit. Check your Codex plan or try again later."
+    } else if text.contains("model_not_found") || text.contains("unsupported model") {
+        "Codex could not use the selected model. Choose another model or use Codex default."
+    } else {
+        "Codex CLI failed. Check sign-in, model and reasoning in Settings."
+    }
+}
+
+fn run(cmd: &mut Command, input: Option<String>, timeout: Duration) -> Result<Vec<u8>> {
+    let dir = tempfile::tempdir()?;
+    hide_window(cmd);
     let mut child = cmd
         .current_dir(dir.path())
         .stdin(if input.is_some() {
@@ -339,10 +570,27 @@ fn run(cmd: &mut Command, input: Option<String>, timeout: Duration) -> Result<Ve
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .context("Could not start Codex CLI")?;
     let start = Instant::now();
+    // Keep only enough stderr to classify a failure. Never show or save stderr,
+    // which may include meeting text, local paths, or connection details.
+    let mut stderr = child.stderr.take().unwrap();
+    let (send_error, receive_error) = crossbeam_channel::bounded(1);
+    thread::spawn(move || {
+        const ERROR_LIMIT: usize = 8192;
+        let mut tail = Vec::new();
+        let mut buffer = [0; 4096];
+        while let Ok(count) = stderr.read(&mut buffer) {
+            if count == 0 {
+                break;
+            }
+            tail.extend_from_slice(&buffer[..count]);
+            tail.drain(..tail.len().saturating_sub(ERROR_LIMIT));
+        }
+        let _ = send_error.send(tail);
+    });
     // Both pipes can exceed the OS buffer. Keep the deadline active even
     // when the CLI stalls before reading stdin or while writing its catalog.
     let writer = input.map(|input| {
@@ -373,10 +621,12 @@ fn run(cmd: &mut Command, input: Option<String>, timeout: Duration) -> Result<Ve
             }
         }
     };
-    ensure!(
-        status.success(),
-        "Codex CLI failed. Check codex login, the selected model and reasoning, or update the CLI."
-    );
+    if !status.success() {
+        let stderr = receive_error
+            .recv_timeout(timeout.saturating_sub(start.elapsed()))
+            .unwrap_or_default();
+        bail!("{}", failure_message(&stderr));
+    }
     if let Some(writer) = writer {
         writer
             .recv_timeout(timeout.saturating_sub(start.elapsed()))
@@ -416,15 +666,24 @@ mod tests {
     #[test]
     fn headless_arguments_isolate_the_session_and_allow_defaults() {
         let servers = server_names(
-            br#"[{"name":"tracker","enabled":true,"transport":{"type":"stdio"}},{"name":"team-notes"}]"#,
+            br#"[{"name":"tracker","enabled":true},{"name":"offline","enabled":false}]"#,
         )
         .unwrap();
-        for invalid in [r#"[{"name":"a.b=1"}]"#, r#"[{"name":""}]"#, "{}"] {
-            assert!(server_names(invalid.as_bytes()).is_err());
+        assert_eq!(servers, ["tracker"]);
+        for invalid in ["a.b=1", ""] {
+            assert!(approval_override("mcp_servers", invalid).is_err());
         }
+        let plugin = CatalogServer {
+            name: "notes".into(),
+            plugin_id: Some("example@catalog".into()),
+        };
+        let policies = [
+            approval_override("mcp_servers", &servers[0]).unwrap(),
+            plugin_override(&plugin).unwrap().unwrap(),
+        ];
         let args = |model: &str, effort: &str, sources: Sources| {
             let mut cmd = Command::new("codex");
-            configure(&mut cmd, model, effort, sources, &servers).unwrap();
+            configure(&mut cmd, model, effort, sources, &policies).unwrap();
             cmd.get_args()
                 .map(|s| s.to_str().unwrap().to_owned())
                 .collect::<Vec<_>>()
@@ -472,10 +731,18 @@ mod tests {
             },
         );
         assert!(connected.iter().any(|arg| arg == "web_search=\"disabled\""));
-        for name in ["tracker", "team-notes"] {
-            let limit = format!("mcp_servers.{name}.default_tools_approval_mode=\"writes\"");
-            assert!(connected.windows(2).any(|p| p == ["-c", limit.as_str()]));
+        for path in [
+            "mcp_servers.tracker",
+            "plugins.example@catalog.mcp_servers.notes",
+        ] {
+            let policy = format!("{path}.default_tools_approval_mode=\"writes\"");
+            assert!(connected.windows(2).any(|p| p == ["-c", policy.as_str()]));
         }
+        assert!(
+            !connected
+                .iter()
+                .any(|arg| arg.starts_with("mcp_servers.notes."))
+        );
         for arg in [
             "--ignore-user-config",
             "features.plugins=false",
@@ -512,6 +779,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reports_configuration_failure_without_showing_cli_output() {
+        let stderr =
+            b"Example meeting text\nError loading config.toml: invalid transport in example";
+        assert_eq!(
+            failure_message(stderr),
+            "Codex could not load an MCP server configuration. Check connected apps and plugins in Settings."
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn reads_only_stdout_and_times_out_even_with_blocked_input() {
@@ -538,17 +815,20 @@ mod tests {
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
-    fn windows_prefers_the_native_npm_binary_over_a_batch_wrapper() {
+    fn windows_resolves_npm_launchers_to_the_native_cli() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         std::fs::write(path.join("codex.cmd"), "").unwrap();
+        let shim = path.join("codex.ps1");
+        std::fs::write(&shim, "").unwrap();
         assert!(executable(path).is_none());
         let vendor = path.join("node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc");
         for folder in ["codex", "bin"] {
             let binary = vendor.join(folder).join("codex.exe");
             std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
             std::fs::write(&binary, "").unwrap();
-            assert_eq!(executable(path), Some(binary));
+            assert_eq!(executable(path), Some(binary.clone()));
+            assert_eq!(find(&shim.to_string_lossy()).unwrap(), binary);
         }
     }
 }
