@@ -11,5 +11,5 @@ The app is a Rust desktop executable for macOS and Windows. Keep first launch of
 - `packaging/installer.iss` is a per-user Inno Setup installer. It has to work next to in-app updates and `install.ps1`, which use the same folder. `packaging/test-installer.ps1` checks it on the release runner only.
 - `src/keys.rs` saves API keys in the macOS Keychain or Windows Credential Manager, one per server. Never write a key to settings, logs or transcripts, and never send it to another server. Read keys off the render thread because macOS can ask for permission. Environment variables stay supported.
 - `src/store.rs` owns Markdown, stats and the shared profile book. Keep updates atomic and protect profile read-modify-write with the file lock.
-- `src/teams.rs` is Windows only. Fall back to the configured remote speaker.
+- Teams and Webex speaker detection use Windows UI Automation. Fall back to the configured remote speaker.
 - Run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked`. Tests use synthetic audio, temporary folders and a loopback mock. See README for packaging and hardware checks.

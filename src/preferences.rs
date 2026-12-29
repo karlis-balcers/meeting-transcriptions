@@ -146,6 +146,11 @@ impl Providers {
         self.model = None;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_model_missing(&mut self, model: LocalModel) {
+        self.model = Some((model, false));
+    }
+
     /// Saves or removes the keys that the user changed for the servers in use.
     pub fn save_keys(&mut self, s: &Settings) -> anyhow::Result<()> {
         let chat = |enabled: bool, api: &str| enabled && api != codex::PROVIDER;
@@ -432,6 +437,8 @@ pub fn show(
     field(ui, "Names & keywords", &mut s.keywords);
     #[cfg(windows)]
     field(ui, "Teams title prefix", &mut s.teams_window_name);
+    #[cfg(windows)]
+    ui.checkbox(&mut s.webex_speaker_detection, "Detect Webex speakers");
     ui.horizontal(|ui| {
         let width = (ui.available_width() - 100.).max(200.);
         ui.allocate_ui_with_layout(
