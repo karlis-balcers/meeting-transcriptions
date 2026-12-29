@@ -86,9 +86,17 @@ pub fn start(
             }
             Ok((engine, active)) => {
                 #[cfg(windows)]
-                if !demo && engine.settings.system && !engine.settings.teams_window_name.is_empty()
+                if !demo
+                    && engine.settings.system
+                    && (engine.settings.webex_speaker_detection
+                        || !engine.settings.teams_window_name.is_empty())
                 {
-                    crate::teams::watch(callback, stop, engine.settings.teams_window_name.clone());
+                    crate::speakers::watch(
+                        callback,
+                        stop,
+                        engine.settings.teams_window_name.clone(),
+                        engine.settings.webex_speaker_detection,
+                    );
                 }
                 engine.capture(rx, active, demo);
             }
@@ -179,9 +187,9 @@ impl Active {
         }
         self.flush(src)?;
         // A new sample rate cannot inherit fractional resampler state.
-        let hold = self.gates[src].hold_for_teams;
+        let hold = self.gates[src].hold_for_speaker;
         self.gates[src] = Gate::default();
-        self.gates[src].hold_for_teams = hold;
+        self.gates[src].hold_for_speaker = hold;
         Ok(())
     }
 
@@ -205,7 +213,7 @@ impl Active {
     }
 
     #[cfg(any(windows, test))]
-    fn teams_speaker(
+    fn meeting_speaker(
         &mut self,
         name: String,
         title: String,
@@ -226,13 +234,13 @@ impl Active {
             f64::INFINITY
         } else {
             let observed = at.saturating_duration_since(self.since).as_secs_f64();
-            self.gates[SYSTEM].teams_boundary(observed, changed, s)
+            self.gates[SYSTEM].speaker_boundary(observed, changed, s)
         };
         self.release_playback(through, s)?;
         if changed || new_meeting || !in_meeting {
             self.flush(SYSTEM)?;
         }
-        self.gates[SYSTEM].hold_for_teams = in_meeting;
+        self.gates[SYSTEM].hold_for_speaker = in_meeting;
         self.speakers[SYSTEM] = next;
         if new_meeting {
             self.title = title;
@@ -344,7 +352,8 @@ impl Engine {
                         };
                         let previous = std::mem::replace(&mut active, next);
                         active.speakers[SYSTEM] = previous.speakers[SYSTEM].clone();
-                        active.gates[SYSTEM].hold_for_teams = previous.gates[SYSTEM].hold_for_teams;
+                        active.gates[SYSTEM].hold_for_speaker =
+                            previous.gates[SYSTEM].hold_for_speaker;
                         active.title = previous.title.clone();
                         let _ = self.events.send(Event::Routes(active.id, routes));
                         previous.finish(&self.events, s);
@@ -369,7 +378,7 @@ impl Engine {
                         in_meeting,
                         at,
                     }) => {
-                        active.teams_speaker(name, title, in_meeting, at, s)?;
+                        active.meeting_speaker(name, title, in_meeting, at, s)?;
                     }
                     Ok(Input::Rename(old, new)) => {
                         if active.tx.try_send(Work::Rename(old, new)).is_err() {
@@ -397,9 +406,9 @@ impl Engine {
                             ),
                         ));
                     }
-                    if active.gates[SYSTEM].hold_for_teams {
+                    if active.gates[SYSTEM].hold_for_speaker {
                         // Polls normally release playback. Bound memory and
-                        // latency if the Teams UI Automation call stalls.
+                        // latency if a UI Automation call stalls.
                         active.release_playback(
                             tick.saturating_duration_since(active.since).as_secs_f64() - 3.,
                             s,
@@ -943,7 +952,7 @@ mod tests {
             skipped: 0,
             reported: 0,
         };
-        active.gates[SYSTEM].hold_for_teams = true;
+        active.gates[SYSTEM].hold_for_speaker = true;
         (active, work)
     }
 
@@ -963,7 +972,7 @@ mod tests {
             .push(SYSTEM, 48000, &vec![0.2; 24000], at, &s)
             .unwrap();
         active.change_device(SYSTEM, &s).unwrap();
-        assert!(active.gates[SYSTEM].hold_for_teams);
+        assert!(active.gates[SYSTEM].hold_for_speaker);
         let Work::Audio(held) = work.try_recv().unwrap() else {
             panic!("Missing playback")
         };
@@ -986,7 +995,7 @@ mod tests {
     fn teams_handoff_counts_from_first_highlight_even_with_slow_confirmation() {
         let s = Settings::default();
         let (mut active, work) = teams_call();
-        let mut tracker = crate::teams::SpeakerTracker::default();
+        let mut tracker = crate::speakers::SpeakerTracker::default();
         let first = ["First".to_string()];
         let both = ["First".to_string(), "Second".to_string()];
         let since = active.since;
@@ -1004,7 +1013,7 @@ mod tests {
             let names = if ms < 3000 { &first[..] } else { &both[..] };
             let (name, observed) = tracker.update(names, at);
             active
-                .teams_speaker(name.into(), "Teams call".into(), true, observed, &s)
+                .meeting_speaker(name.into(), "Teams call".into(), true, observed, &s)
                 .unwrap();
             if ms < 3800 {
                 assert!(work.is_empty());
@@ -1039,7 +1048,7 @@ mod tests {
             active.push(SYSTEM, RATE as u32, &samples, at, &s).unwrap();
             for name in ["First", "Second"] {
                 active
-                    .teams_speaker(name.into(), "Teams call".into(), true, at, &s)
+                    .meeting_speaker(name.into(), "Teams call".into(), true, at, &s)
                     .unwrap();
             }
             active.split(&s).unwrap();
@@ -1062,7 +1071,7 @@ mod tests {
     fn teams_flicker_and_fallback_do_not_steal_the_tail() {
         let s = Settings::default();
         let (mut active, work) = teams_call();
-        let mut tracker = crate::teams::SpeakerTracker::default();
+        let mut tracker = crate::speakers::SpeakerTracker::default();
         let since = active.since;
         let first = ["First".to_string()];
         for ms in [0, 150, 300] {
@@ -1087,7 +1096,7 @@ mod tests {
             let (name, at) = tracker.update(names, since + Duration::from_millis(ms));
             assert_eq!(name, if ms < 2350 { "First" } else { "" });
             active
-                .teams_speaker(name.into(), "Teams call".into(), true, at, &s)
+                .meeting_speaker(name.into(), "Teams call".into(), true, at, &s)
                 .unwrap();
         }
         assert_eq!(active.speakers[SYSTEM], s.remote_speaker_name);

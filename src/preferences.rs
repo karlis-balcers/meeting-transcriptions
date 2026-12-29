@@ -432,6 +432,8 @@ pub fn show(
     field(ui, "Names & keywords", &mut s.keywords);
     #[cfg(windows)]
     field(ui, "Teams title prefix", &mut s.teams_window_name);
+    #[cfg(windows)]
+    ui.checkbox(&mut s.webex_speaker_detection, "Detect Webex speakers");
     ui.horizontal(|ui| {
         let width = (ui.available_width() - 100.).max(200.);
         ui.allocate_ui_with_layout(

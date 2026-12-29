@@ -9,12 +9,16 @@ mod preferences;
 mod questions;
 mod recording;
 mod settings;
+#[cfg(any(windows, test))]
+mod speakers;
 mod speech;
 mod store;
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 mod teams;
 mod ui;
 mod updates;
+#[cfg(any(windows, test))]
+mod webex;
 
 use anyhow::{Context, Result, bail, ensure};
 use std::path::PathBuf;

@@ -157,11 +157,11 @@ pub struct Clip {
 
 pub const FRAME: usize = RATE / 50;
 const MIN_VOICE: usize = FRAME * 3;
-const TEAMS_LOOKBACK: f64 = 1.;
+const SPEAKER_LOOKBACK: f64 = 1.;
 const PAUSE_SEARCH: f64 = 0.32;
 const PAUSE_FRAMES: usize = 5;
-const TEAMS_HOLDBACK: f64 =
-    TEAMS_LOOKBACK + PAUSE_SEARCH + (PAUSE_FRAMES * FRAME) as f64 / RATE as f64;
+const SPEAKER_HOLDBACK: f64 =
+    SPEAKER_LOOKBACK + PAUSE_SEARCH + (PAUSE_FRAMES * FRAME) as f64 / RATE as f64;
 
 // Integration over each 16 kHz sample interval. Carry fractional samples across
 // device callbacks so 44.1 kHz and 48 kHz sources keep their own clocks.
@@ -180,7 +180,7 @@ pub struct Gate {
     resuming: usize,
     pub peak: f32,
     last: Option<Instant>,
-    pub hold_for_teams: bool,
+    pub hold_for_speaker: bool,
     held: VecDeque<(f64, Vec<f32>, f32)>,
 }
 
@@ -215,7 +215,7 @@ impl Gate {
                         let rms = frame_rms(&self.frame);
                         self.peak = self.peak.max(rms);
                         let mut frame = std::mem::take(&mut self.frame);
-                        if self.hold_for_teams {
+                        if self.hold_for_speaker {
                             self.held.push_back((time, frame, rms));
                         } else {
                             let ready = self.analyze(&mut frame, time, rms, s);
@@ -240,10 +240,10 @@ impl Gate {
     }
 
     #[cfg(any(windows, test))]
-    pub fn teams_boundary(&self, observed: f64, change: bool, s: &Settings) -> f64 {
-        let target = observed - TEAMS_LOOKBACK;
+    pub fn speaker_boundary(&self, observed: f64, change: bool, s: &Settings) -> f64 {
+        let target = observed - SPEAKER_LOOKBACK;
         if !change {
-            return observed - TEAMS_HOLDBACK;
+            return observed - SPEAKER_HOLDBACK;
         }
         // A highlight is approximate. Prefer the closest quiet interval of
         // at least 100 ms followed by speech. With no pause, use exactly 1 s.
@@ -335,9 +335,9 @@ impl Gate {
         !self.speech.is_empty()
             && self.held.is_empty()
             && self.last.is_some_and(|t| {
-                let gap = if self.hold_for_teams {
+                let gap = if self.hold_for_speaker {
                     t.elapsed()
-                        .saturating_sub(Duration::from_secs_f64(TEAMS_HOLDBACK))
+                        .saturating_sub(Duration::from_secs_f64(SPEAKER_HOLDBACK))
                 } else {
                     t.elapsed()
                 };
