@@ -146,6 +146,11 @@ impl Providers {
         self.model = None;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_model_missing(&mut self, model: LocalModel) {
+        self.model = Some((model, false));
+    }
+
     /// Saves or removes the keys that the user changed for the servers in use.
     pub fn save_keys(&mut self, s: &Settings) -> anyhow::Result<()> {
         let chat = |enabled: bool, api: &str| enabled && api != codex::PROVIDER;
